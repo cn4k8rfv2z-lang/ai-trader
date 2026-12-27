@@ -6,7 +6,7 @@ raz na dobę robi backtest i zapisuje stronę do public/index.html.
 """
 import bisect, html, json, os, time, urllib.request
 
-VERSION = "3.0"
+VERSION = "4.0"
 SYMBOLS = ["BTCUSDT", "ETHUSDT", "SOLUSDT"]
 START = 10_000.0
 RISK = 0.005            # 0,5% kapitału na transakcję
@@ -396,6 +396,24 @@ def stats(b):
 
 
 # ---------- backtest ----------
+def act(b, sym, m15, t):
+    """Tryb aktywny: LONG gdy EMA9 > EMA21 (15M), SHORT gdy niżej; odwraca pozycję. Zwraca opis."""
+    closes = [x[4] for x in m15]
+    fast, slow, price = ema(closes, 9)[-1], ema(closes, 21)[-1], closes[-1]
+    atr = atr_adx(m15)[0]
+    p = b["open"].get(sym)
+    if abs(fast - slow) < 0.1 * atr:            # brak wyraźnego kierunku: nic nie zmieniaj
+        return "brak wyraźnego kierunku"
+    d = 1 if fast > slow else -1
+    if p and p["d"] == d:
+        return "trzyma " + p["side"]
+    if p:
+        close_part(b, sym, p["qty"], price, "zmiana trendu", t)
+    sig = {"side": "LONG" if d == 1 else "SHORT", "score": 100, "veto": [], "points": {},
+           "stop": price - d * 2 * atr}
+    return open_position(b, sym, sig, price, t, 0) or "otworzył " + sig["side"]
+
+
 def widen(sig):
     d = 1 if sig["side"] == "LONG" else -1
     return {**sig, "stop": sig["price"] - d * 1.8 * abs(sig["price"] - sig["stop"])}
@@ -416,7 +434,7 @@ def backtest():
     times = {s: {tf: [x[0] for x in data[s][tf]] for tf in TF} for s in SYMBOLS}
     index = {s: {x[0]: i for i, x in enumerate(data[s]["15m"])} for s in SYMBOLS}
     timeline = sorted({t for s in SYMBOLS for t in times[s]["15m"][-need:]})
-    books = {name: new_book() for name in VARIANTS}
+    books = {name: new_book() for name in ["AKTYWNY (na żywo)", *VARIANTS]}
     cache = {}
     for t in timeline:
         for s in SYMBOLS:
@@ -426,6 +444,7 @@ def backtest():
             for b in books.values():
                 roll_day(b, t)
                 manage(b, s, data[s]["15m"][i])
+            act(books["AKTYWNY (na żywo)"], s, data[s]["15m"][max(0, i - 99):i + 1], t)
             # tylko świece zamknięte do chwili t (bez podglądania przyszłości)
             ends = {tf: bisect.bisect_right(times[s][tf], t) for tf in ("1d", "4h", "1h")}
             if min(ends.values()) < 60:
@@ -513,18 +532,20 @@ def step(s):
                 status, why = "REJECTED", ", ".join(sig["veto"])
             elif sig["score"] < MIN_SCORE:
                 why = f"punktacja {sig['score']} < {MIN_SCORE}"
-            elif seen != m15[-1][0] and sym not in b["open"]:
-                ok, why = ai_check(sym, ctx, sig)
-                if ok:
-                    refusal = open_position(b, sym, sig, m15[-1][4], m15[-1][0])
-                    status, why = ("REJECTED", refusal) if refusal else ("READY", why)
-                else:
-                    status = "REJECTED"
-        if status != "WAIT":
+        if seen != m15[-1][0]:
+            before = len(b["closed"]), sym in b["open"]
+            why = act(b, sym, m15[-100:], m15[-1][0])
+            status = "OTWARTE" if sym in b["open"] else "CZEKA"
+            changed = (len(b["closed"]), sym in b["open"]) != before
+        else:
+            old = s["analysis"].get(sym, {})
+            status, why = old.get("decision_status", "CZEKA"), old.get("reason", "")
+            changed = False
+        if changed:
             s["log"] = (s.get("log", []) + [{"czas": time.strftime("%d.%m %H:%M", time.gmtime()),
                         "para": sym, "status": status, "punkty": sig["score"], "powód": why}])[-50:]
         s["analysis"][sym] = {
-            "symbol": sym, "decision": sig["side"] if status == "READY" else "NO TRADE",
+            "symbol": sym, "decision": b["open"][sym]["side"] if sym in b["open"] else "NO TRADE",
             "score": sig["score"] if sig else 0, "kierunek": sig["side"] if sig else None,
             "trend_1d": ctx["d1"], "trend_4h": ctx["h4"], "trend_1h": ctx["h1"],
             "trend_15m": sig["trend_15m"] if sig else None, "bos": ctx["bos"][1],
@@ -605,7 +626,7 @@ pre{{overflow-x:auto;font-size:12px}}svg{{width:100%;background:#171a21}}.big{{f
 <h3>Wyniki na żywo</h3>{table([stats(b)])}
 <h3>Backtest {BACKTEST_DAYS} dni</h3>{table(bt)}
 <h3>Czy wynik się powtarza?</h3>{table(per)}<h3>Kalibracja punktów</h3>{table(res["calib"])}
-<p class=dim>Na żywo gra tylko wariant bazowy. Wynik z przeszłości nie gwarantuje zysku.</p>
+<p class=dim>Na żywo gra tryb AKTYWNY; punktacja w analizie jest tylko informacyjna. Wynik z przeszłości nie gwarantuje zysku.</p>
 <script>
 const book={live};
 async function tick(){{
