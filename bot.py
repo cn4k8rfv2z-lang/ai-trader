@@ -4,10 +4,15 @@
 Każde uruchomienie: pobiera świece z Binance, pilnuje SL/TP, ocenia setupy 0-100,
 raz na dobę robi backtest i zapisuje stronę do public/index.html.
 """
-import bisect, html, json, os, time, urllib.request
+import bisect, html, json, os, time, urllib.parse, urllib.request
+from concurrent.futures import ThreadPoolExecutor
 
-VERSION = "4.0"
+VERSION = "5.0"
 SYMBOLS = ["BTCUSDT", "ETHUSDT", "SOLUSDT"]
+FOREX = ["EURUSD=X", "GBPUSD=X", "AUDUSD=X", "NZDUSD=X"]   # tylko pary kwotowane w USD
+OTHER = ["GC=F", "^GSPC", "^NDX", "^DJI"]                   # złoto, S&P 500, Nasdaq 100, Dow
+MARKETS = SYMBOLS + FOREX + OTHER
+NAMES = {"GC=F": "ZŁOTO", "^GSPC": "S&P500", "^NDX": "NASDAQ100", "^DJI": "DOW JONES"}
 START = 10_000.0
 RISK = 0.005            # 0,5% kapitału na transakcję
 DAY_LOSS = 0.02         # po -2% w ciągu dnia brak nowych pozycji
@@ -27,6 +32,36 @@ def http_json(url, body=None, headers=None):
     req = urllib.request.Request(url, json.dumps(body).encode() if body else None, headers or {})
     with urllib.request.urlopen(req, timeout=60) as r:
         return json.load(r)
+
+
+def costs(sym):
+    """(prowizja, poślizg) dla danego rynku."""
+    if sym in FOREX:
+        return 0.00002, 0.00005
+    if sym in OTHER:
+        return 0.0001, 0.0001
+    return FEE, SLIP
+
+
+def yahoo(sym, tf, count):
+    """Forex, złoto i indeksy (nieoficjalne API Yahoo, bywa opóźnione)."""
+    interval, span = {"15m": ("15m", "1mo"), "1h": ("60m", "6mo"), "4h": ("60m", "6mo"),
+                      "1d": ("1d", "2y")}[tf]
+    r = http_json("https://query1.finance.yahoo.com/v8/finance/chart/"
+                  f"{urllib.parse.quote(sym)}?interval={interval}&range={span}",
+                  headers={"User-Agent": "Mozilla/5.0"})["chart"]["result"][0]
+    q, step_s, rows = r["indicators"]["quote"][0], TF["1h" if tf == "4h" else tf], []
+    for t, o, h, l, c, v in zip(r["timestamp"], q["open"], q["high"], q["low"], q["close"], q["volume"]):
+        if None not in (o, h, l, c) and t + step_s <= time.time():
+            rows.append((t + step_s, o, h, l, c, v or 0, (v or 0) / 2))
+    if tf == "4h":
+        groups = {}
+        for x in rows:
+            groups.setdefault(int((x[0] - 1) // 14400), []).append(x)
+        rows = [(g[-1][0], g[0][1], max(x[2] for x in g), min(x[3] for x in g), g[-1][4],
+                 sum(x[5] for x in g), sum(x[6] for x in g))
+                for k, g in sorted(groups.items()) if (k + 1) * 14400 <= time.time()]
+    return rows[-count:]
 
 
 def candles(sym, tf, count):
@@ -205,7 +240,7 @@ def context(d1, h4, h1):
 
 
 # ---------- ocena setupu ----------
-def evaluate(ctx, m15):
+def evaluate(ctx, m15, sym="BTCUSDT"):
     """Zwraca najlepszy z LONG/SHORT: punktacja, SL, cele i powody."""
     last, prev = m15[-1], m15[-2]
     _, o, h, l, c, v = last[:6]
@@ -244,7 +279,7 @@ def evaluate(ctx, m15):
         pin = wick > 0.6
         inside_break = prev[2] <= m15[-3][2] and prev[3] >= m15[-3][3] and d * (c - (prev[2] if d == 1 else prev[3])) > 0
         breakout = strong and d * (c - (max(x[2] for x in m15[-21:-1]) if d == 1 else min(x[3] for x in m15[-21:-1]))) > 0
-        cost_r = 2 * (FEE + SLIP) * c / risk    # koszty jako część ryzyka
+        cost_r = 2 * sum(costs(sym)) * c / risk    # koszty jako część ryzyka
         points = {
             "trend 1D/4H": 15 if ctx["d1"] == ctx["h4"] == want else 7 if ctx["h4"] == want else 0,
             "struktura": (10 if ctx["struct"] == ("HH/HL" if d == 1 else "LH/LL") else 0) + (5 if ctx["bos"][0] == d else 0),
@@ -269,7 +304,10 @@ def evaluate(ctx, m15):
             veto.append("rynek chaotyczny")
         if ctx["div"] == -d:
             veto.append("dywergencja przeciwko")
-        sig = {"side": side, "score": sum(points.values()), "points": points, "stop": stop,
+        total = sum(points.values())
+        if not any(x[5] for x in m15[-21:]):       # brak wolumenu (forex, indeksy): skala bez niego
+            total = round((total - points["wolumen"]) * 100 / 90)
+        sig = {"side": side, "score": total, "points": points, "stop": stop,
                "tp1": c + d * risk, "tp2": c + d * max(MIN_RR, min(rr, 3.0)) * risk,
                "tp3": c + d * 3 * risk, "rr": rr, "veto": veto, "price": c,
                "atr": atr, "sweep": sweep, "vol_ok": v > avg_vol, "zones": inzone,
@@ -298,13 +336,15 @@ def roll_day(b, t):
 
 def open_position(b, sym, sig, price, t, min_score=MIN_SCORE):
     d = 1 if sig["side"] == "LONG" else -1
-    entry = price * (1 + d * SLIP)
+    fee, slip = costs(sym)
+    entry = price * (1 + d * slip)
     risk = d * (entry - sig["stop"])
     if sig["veto"] or sig["score"] < min_score or risk <= 0:
         return "warunki wejścia niespełnione"
     if sym in b["open"] or len(b["open"]) >= MAX_OPEN:
         return "limit pozycji"
-    if sum(p["d"] == d for p in b["open"].values()) >= MAX_SAME_SIDE:
+    group = next((g for g in (FOREX, OTHER) if sym in g), SYMBOLS)
+    if sum(p["d"] == d for k, p in b["open"].items() if k in group) >= MAX_SAME_SIDE:
         return "filtr korelacji"
     eq = equity(b)
     # limit dzienny liczony razem z ryzykiem otwartych pozycji
@@ -312,22 +352,23 @@ def open_position(b, sym, sig, price, t, min_score=MIN_SCORE):
     if b["day_start"] - eq + at_risk + eq * RISK > b["day_start"] * DAY_LOSS:
         return "limit dziennej straty"
     free = eq - sum(p["entry"] * p["qty"] for p in b["open"].values())   # bez dźwigni
-    qty = min(eq * RISK / (risk + 2 * (FEE + SLIP) * entry), max(free, 0) / entry)
+    qty = min(eq * RISK / (risk + 2 * (fee + slip) * entry), max(free, 0) / entry)
     if qty * entry < 10:
         return "pozycja zbyt mała"
-    b["cash"] -= qty * entry * FEE
+    b["cash"] -= qty * entry * fee
     b["open"][sym] = {"d": d, "side": sig["side"], "entry": entry, "qty": qty, "stop": sig["stop"],
                       "tp1": entry + d * risk, "tp2": entry + d * 2 * risk, "tp3": entry + d * 3 * risk,
                       "r": risk, "q0": qty, "hit": 0, "risk_usd": qty * risk, "t": t,
-                      "pnl": -qty * entry * FEE, "score": sig["score"],
+                      "pnl": -qty * entry * fee, "score": sig["score"],
                       "mfe": 0.0, "mae": 0.0, "points": sig["points"], "version": VERSION}
     return None
 
 
 def close_part(b, sym, qty, level, why, t):
     p = b["open"][sym]
-    price = level * (1 - p["d"] * SLIP)
-    pnl = p["d"] * (price - p["entry"]) * qty - price * qty * FEE
+    fee, slip = costs(sym)
+    price = level * (1 - p["d"] * slip)
+    pnl = p["d"] * (price - p["entry"]) * qty - price * qty * fee
     b["cash"] += pnl
     p["pnl"] += pnl
     p["qty"] -= qty
@@ -396,24 +437,6 @@ def stats(b):
 
 
 # ---------- backtest ----------
-def act(b, sym, m15, t):
-    """Tryb aktywny: LONG gdy EMA9 > EMA21 (15M), SHORT gdy niżej; odwraca pozycję. Zwraca opis."""
-    closes = [x[4] for x in m15]
-    fast, slow, price = ema(closes, 9)[-1], ema(closes, 21)[-1], closes[-1]
-    atr = atr_adx(m15)[0]
-    p = b["open"].get(sym)
-    if abs(fast - slow) < 0.1 * atr:            # brak wyraźnego kierunku: nic nie zmieniaj
-        return "brak wyraźnego kierunku"
-    d = 1 if fast > slow else -1
-    if p and p["d"] == d:
-        return "trzyma " + p["side"]
-    if p:
-        close_part(b, sym, p["qty"], price, "zmiana trendu", t)
-    sig = {"side": "LONG" if d == 1 else "SHORT", "score": 100, "veto": [], "points": {},
-           "stop": price - d * 2 * atr}
-    return open_position(b, sym, sig, price, t, 0) or "otworzył " + sig["side"]
-
-
 def widen(sig):
     d = 1 if sig["side"] == "LONG" else -1
     return {**sig, "stop": sig["price"] - d * 1.8 * abs(sig["price"] - sig["stop"])}
@@ -434,7 +457,7 @@ def backtest():
     times = {s: {tf: [x[0] for x in data[s][tf]] for tf in TF} for s in SYMBOLS}
     index = {s: {x[0]: i for i, x in enumerate(data[s]["15m"])} for s in SYMBOLS}
     timeline = sorted({t for s in SYMBOLS for t in times[s]["15m"][-need:]})
-    books = {name: new_book() for name in ["AKTYWNY (na żywo)", *VARIANTS]}
+    books = {name: new_book() for name in VARIANTS}
     cache = {}
     for t in timeline:
         for s in SYMBOLS:
@@ -444,7 +467,6 @@ def backtest():
             for b in books.values():
                 roll_day(b, t)
                 manage(b, s, data[s]["15m"][i])
-            act(books["AKTYWNY (na żywo)"], s, data[s]["15m"][max(0, i - 99):i + 1], t)
             # tylko świece zamknięte do chwili t (bez podglądania przyszłości)
             ends = {tf: bisect.bisect_right(times[s][tf], t) for tf in ("1d", "4h", "1h")}
             if min(ends.values()) < 60:
@@ -510,10 +532,26 @@ def load():
             "backtest": None, "backtest_t": 0, "error": ""}
 
 
+def fetch(sym):
+    """Jeden "agent" na rynek: sam pobiera swoje dane."""
+    try:
+        get = candles if sym in SYMBOLS else yahoo
+        return {tf: get(sym, tf, 200) for tf in TF}
+    except Exception as e:
+        return e
+
+
 def step(s):
-    b = s["book"]
-    for sym in SYMBOLS:
-        data = {tf: candles(sym, tf, 200) for tf in TF}
+    b, errors = s["book"], []
+    with ThreadPoolExecutor(max_workers=len(MARKETS)) as pool:
+        fetched = dict(zip(MARKETS, pool.map(fetch, MARKETS)))
+    for sym, data in fetched.items():
+        if isinstance(data, Exception):
+            errors.append(f"{sym}: {type(data).__name__}")
+            continue
+        if min(len(data[tf]) for tf in TF) < 60:
+            errors.append(f"{sym}: za mało danych")
+            continue
         m15 = data["15m"]
         seen = s["last"].get(sym)
         roll_day(b, time.time())
@@ -522,30 +560,35 @@ def step(s):
                 manage(b, sym, x)
         b["marks"][sym] = m15[-1][4]
         s["last"][sym] = m15[-1][0]
+        p = b["open"].get(sym)
+        if p and not p["points"]:              # pozycje z dawnego trybu aktywnego
+            close_part(b, sym, p["qty"], m15[-1][4], "zmiana trybu", time.time())
         if time.time() - m15[-1][0] > 3600:
-            raise RuntimeError(f"nieaktualne dane {sym}")
+            s["analysis"][sym] = {"symbol": sym, "decision": "NO TRADE", "score": 0, "trend_1d": "-",
+                                  "trend_4h": "-", "trend_1h": "-", "market_structure": "-",
+                                  "market_regime": "-", "reason": "rynek zamknięty lub stare dane",
+                                  "decision_status": "WAIT"}
+            continue
         ctx = context(data["1d"], data["4h"], data["1h"])
-        sig = evaluate(ctx, m15[-100:])
+        sig = evaluate(ctx, m15[-100:], sym)
         status, why = "WAIT", "brak setupu"
         if sig:
             if sig["veto"]:
                 status, why = "REJECTED", ", ".join(sig["veto"])
             elif sig["score"] < MIN_SCORE:
                 why = f"punktacja {sig['score']} < {MIN_SCORE}"
-        if seen != m15[-1][0]:
-            before = len(b["closed"]), sym in b["open"]
-            why = act(b, sym, m15[-100:], m15[-1][0])
-            status = "OTWARTE" if sym in b["open"] else "CZEKA"
-            changed = (len(b["closed"]), sym in b["open"]) != before
-        else:
-            old = s["analysis"].get(sym, {})
-            status, why = old.get("decision_status", "CZEKA"), old.get("reason", "")
-            changed = False
-        if changed:
+            elif seen != m15[-1][0] and sym not in b["open"]:
+                ok, why = ai_check(sym, ctx, sig)
+                if ok:
+                    refusal = open_position(b, sym, sig, m15[-1][4], m15[-1][0])
+                    status, why = ("REJECTED", refusal) if refusal else ("READY", why)
+                else:
+                    status = "REJECTED"
+        if status != "WAIT":
             s["log"] = (s.get("log", []) + [{"czas": time.strftime("%d.%m %H:%M", time.gmtime()),
                         "para": sym, "status": status, "punkty": sig["score"], "powód": why}])[-50:]
         s["analysis"][sym] = {
-            "symbol": sym, "decision": b["open"][sym]["side"] if sym in b["open"] else "NO TRADE",
+            "symbol": sym, "decision": sig["side"] if status == "READY" else "NO TRADE",
             "score": sig["score"] if sig else 0, "kierunek": sig["side"] if sig else None,
             "trend_1d": ctx["d1"], "trend_4h": ctx["h4"], "trend_1h": ctx["h1"],
             "trend_15m": sig["trend_15m"] if sig else None, "bos": ctx["bos"][1],
@@ -567,6 +610,7 @@ def step(s):
             "warnings": sig["veto"] if sig else [],
             "market_structure": ctx["struct"], "market_regime": ctx["regime"],
             "reason": why, "decision_status": status}
+    s["error"] = "Brak danych: " + ", ".join(errors) if errors else ""
     track_dd(b)
     s["history"] = (s["history"] + [[time.time(), equity(b)]])[-5000:]
     if time.time() - s["backtest_t"] > 86400 or s.get("version") != VERSION:
@@ -587,7 +631,7 @@ def render(s):
         return f"<div class=scroll><table><tr>{head}{body}</table></div>"
 
     cards = "".join(
-        f"<div class=card><b>{e(a['symbol'])}</b> · {e(a['decision_status'])} · {a['score']}/100<br>"
+        f"<div class=card><b>{e(NAMES.get(a['symbol'], a['symbol']))}</b> · {e(a['decision_status'])} · {a['score']}/100<br>"
         f"<span class=dim>1D {a['trend_1d']} · 4H {a['trend_4h']} · 1H {a['trend_1h']} · "
         f"{e(a['market_structure'])} · {e(a.get('bos', ''))} · {e(a['market_regime'])}</span><br>{e(a['reason'])}"
         f"<br>cena: <b class=px data-s={a['symbol']}>…</b>"
@@ -608,16 +652,16 @@ def render(s):
     res = s["backtest"] if s["backtest"] and "table" in s["backtest"] else {"table": {}, "periods": {}, "calib": []}
     bt = [{"wariant": k, **v} for k, v in res["table"].items()]
     per = [{"wariant": k, **v} for k, v in res["periods"].items()]
-    live = json.dumps({"cash": b["cash"], "open": b["open"]})
+    live = json.dumps({"cash": b["cash"], "open": b["open"], "marks": b["marks"], "symbols": SYMBOLS})
     eq = equity(b)
     return f"""<!doctype html><html lang=pl><meta charset=utf-8>
-<meta name=viewport content="width=device-width,initial-scale=1"><meta http-equiv=refresh content=900>
+<meta name=viewport content="width=device-width,initial-scale=1">
 <title>AI Trader</title><style>
 body{{font:15px system-ui;background:#0f1115;color:#e8e8e8;max-width:760px;margin:auto;padding:14px}}
 .dim{{color:#999}}.card{{background:#171a21;border-radius:10px;padding:10px;margin:8px 0}}
 .scroll{{overflow-x:auto}}td,th{{padding:4px 8px;text-align:left;white-space:nowrap}}
 pre{{overflow-x:auto;font-size:12px}}svg{{width:100%;background:#171a21}}.big{{font-size:34px;font-weight:700}}</style>
-<h2>AI Trader v2 <span class=dim>(wirtualne $)</span></h2>
+<div id=app><h2>AI Trader <span class=dim>(wirtualne $)</span></h2>
 <div class=big id=eq>${eq:.2f}</div><div class=dim id=live></div><div class=dim>{(eq / START - 1) * 100:+.2f}% · ostatnia analiza {when(time.time())}</div>
 <p style=color:#f77>{e(s['error'])}</p>
 <svg viewBox="0 0 600 150"><polyline fill=none stroke="#4ade80" stroke-width=2 points="{line}"/></svg>
@@ -626,21 +670,33 @@ pre{{overflow-x:auto;font-size:12px}}svg{{width:100%;background:#171a21}}.big{{f
 <h3>Wyniki na żywo</h3>{table([stats(b)])}
 <h3>Backtest {BACKTEST_DAYS} dni</h3>{table(bt)}
 <h3>Czy wynik się powtarza?</h3>{table(per)}<h3>Kalibracja punktów</h3>{table(res["calib"])}
-<p class=dim>Na żywo gra tryb AKTYWNY; punktacja w analizie jest tylko informacyjna. Wynik z przeszłości nie gwarantuje zysku.</p>
+<p class=dim>Wejścia tylko od 80 punktów. Krypto na żywo; forex, złoto i indeksy z ostatniej analizy. Backtest dotyczy tylko krypto. Wynik z przeszłości nie gwarantuje zysku.</p>
+<script type="application/json" id=book>{live}</script></div>
 <script>
-const book={live};
-async function tick(){{
- try{{
-  const q=encodeURIComponent(JSON.stringify({json.dumps(SYMBOLS).replace(" ", "")}));
-  const rows=await (await fetch('https://data-api.binance.vision/api/v3/ticker/price?symbols='+q)).json();
-  const px=Object.fromEntries(rows.map(r=>[r.symbol,+r.price]));
-  document.querySelectorAll('.px').forEach(n=>n.textContent='$'+px[n.dataset.s]);
-  let eq=book.cash; for(const [k,p] of Object.entries(book.open)) eq+=p.d*(px[k]-p.entry)*p.qty;
-  document.getElementById('eq').textContent='$'+eq.toFixed(2);
-  document.getElementById('live').textContent='ceny na żywo: '+new Date().toLocaleTimeString('pl');
- }}catch(e){{document.getElementById('live').textContent='nie udało się pobrać cen na żywo'}}
+let px={{}};
+function show(){{
+ const b=JSON.parse(document.getElementById('book').textContent);
+ document.querySelectorAll('.px').forEach(n=>{{const v=px[n.dataset.s]??b.marks[n.dataset.s];n.textContent=v??'-'}});
+ let eq=b.cash; for(const [k,p] of Object.entries(b.open)) eq+=p.d*((px[k]??b.marks[k]??p.entry)-p.entry)*p.qty;
+ document.getElementById('eq').textContent='$'+eq.toFixed(2);
+ document.getElementById('live').textContent='na żywo: '+new Date().toLocaleTimeString('pl');
 }}
-tick(); setInterval(tick,60000);
+async function prices(){{
+ try{{
+  const list=JSON.parse(document.getElementById('book').textContent).symbols;
+  const rows=await (await fetch('https://data-api.binance.vision/api/v3/ticker/price?symbols='+encodeURIComponent(JSON.stringify(list)))).json();
+  rows.forEach(r=>px[r.symbol]=+r.price); show();
+ }}catch(e){{document.getElementById('live').textContent='brak połączenia z cenami'}}
+ setTimeout(prices,2000);
+}}
+async function reload(){{
+ try{{
+  const t=await (await fetch(location.pathname+'?t='+Date.now(),{{cache:'no-store'}})).text();
+  const fresh=new DOMParser().parseFromString(t,'text/html').getElementById('app');
+  if(fresh){{document.getElementById('app').replaceWith(fresh); show()}}
+ }}catch(e){{}}
+}}
+prices(); setInterval(reload,60000);
 </script></html>"""
 
 
