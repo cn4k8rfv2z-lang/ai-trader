@@ -1,7 +1,7 @@
 name: ai-trader
 on:
   schedule:
-   - cron: "*/5 * * * *"
+   - cron: "*/1 * * * *"
   workflow_dispatch:
 permissions:
   contents: write
