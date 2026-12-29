@@ -7,7 +7,7 @@ raz na dobę robi backtest i zapisuje stronę do public/index.html.
 import bisect, calendar, html, json, os, time, urllib.parse, urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
-VERSION = "6.0"
+VERSION = "7.0"
 SYMBOLS = ["BTCUSDT", "ETHUSDT", "SOLUSDT"]
 FOREX = ["EURUSD=X", "GBPUSD=X", "AUDUSD=X", "NZDUSD=X"]   # tylko pary kwotowane w USD
 OTHER = ["GC=F", "^GSPC", "^NDX", "^DJI"]                   # złoto, S&P 500, Nasdaq 100, Dow
@@ -88,9 +88,9 @@ def yahoo(sym, tf, count):
     return rows[-count:]
 
 
-def candles(sym, tf, count):
+def candles(sym, tf, count, until=None):
     """Ostatnie `count` ZAMKNIĘTYCH świec: (czas_zamknięcia, o, h, l, c, v)."""
-    out, end = {}, int(time.time() * 1000)
+    out, end = {}, int((until or time.time()) * 1000)
     while len(out) < count:
         rows = http_json("https://data-api.binance.vision/api/v3/klines?"
                          f"symbol={sym}&interval={tf}&limit=1000&endTime={end}")
@@ -264,19 +264,19 @@ def context(d1, h4, h1):
 
 
 # ---------- ocena setupu ----------
-def evaluate(ctx, m15, sym="BTCUSDT"):
+def evaluate(ctx, m5, sym="BTCUSDT"):
     """Zwraca najlepszy z LONG/SHORT: punktacja, SL, cele i powody."""
-    last, prev = m15[-1], m15[-2]
+    last, prev = m5[-1], m5[-2]
     _, o, h, l, c, v = last[:6]
     atr, rng = ctx["atr"], (h - l) or 1e-9
-    avg_vol = sum(x[5] for x in m15[-21:-1]) / 20
-    t15 = trend(m15)
+    avg_vol = sum(x[5] for x in m5[-21:-1]) / 20
+    t5 = trend(m5)
     best = None
     for side, d in (("LONG", 1), ("SHORT", -1)):
         want = "UP" if d == 1 else "DOWN"
         levels_stop = ctx["lows"] if d == 1 else ctx["highs"]
         levels_tp = ctx["highs"] if d == 1 else ctx["lows"]
-        recent, before = m15[-8:], m15[-40:-8]
+        recent, before = m5[-8:], m5[-40:-8]
         if d == 1:
             extreme = min(x[3] for x in recent)
             sweep = extreme < min(x[3] for x in before) < c
@@ -294,15 +294,15 @@ def evaluate(ctx, m15, sym="BTCUSDT"):
         if risk <= 0:
             continue
         ahead = sorted((x for x in levels_tp if d * (x - c) > 0.5 * atr), key=lambda x: d * x)
-        rr = d * (ahead[0] - c) / risk if ahead else 3.0
+        rr = d * (ahead[0] - c) / risk if ahead else 0.0   # brak celu = brak R/R
         inzone = [z[3] for z in ctx["zones"] if z[0] == d and z[1] - 0.3 * atr <= extreme <= z[2] + 0.3 * atr]
         near = sum([any(abs(extreme - x) <= 0.5 * atr for x in levels_stop),
                     any(abs(extreme - x) <= 0.5 * atr for x in ctx["fib"] + [ctx["poc"]]),
                     bool(inzone)])
-        delta = d * sum(2 * x[6] - x[5] for x in m15[-4:])      # przewaga kupujących/sprzedających
+        delta = d * sum(2 * x[6] - x[5] for x in m5[-4:])      # przewaga kupujących/sprzedających
         pin = wick > 0.6
-        inside_break = prev[2] <= m15[-3][2] and prev[3] >= m15[-3][3] and d * (c - (prev[2] if d == 1 else prev[3])) > 0
-        breakout = strong and d * (c - (max(x[2] for x in m15[-21:-1]) if d == 1 else min(x[3] for x in m15[-21:-1]))) > 0
+        inside_break = prev[2] <= m5[-3][2] and prev[3] >= m5[-3][3] and d * (c - (prev[2] if d == 1 else prev[3])) > 0
+        breakout = strong and d * (c - (max(x[2] for x in m5[-21:-1]) if d == 1 else min(x[3] for x in m5[-21:-1]))) > 0
         cost_r = 2 * sum(costs(sym)) * c / risk    # koszty jako część ryzyka
         points = {
             "trend 1D/4H": 15 if ctx["d1"] == ctx["h4"] == want else 7 if ctx["h4"] == want else 0,
@@ -314,12 +314,12 @@ def evaluate(ctx, m15, sym="BTCUSDT"):
                         + (3 if d * ctx["obv"] > 0 or ctx["div"] == d else 0),
             "świeca": 10 if engulf or pin or inside_break or breakout else 7 if strong or wick > 0.5 else 0,
             "R/R": 10 if rr >= MIN_RR else 0,
-            "niższe TF": 5 if t15 == want else 0,
+            "trend 5M": 5 if t5 == want else 0,
             "koszty/rynek": 5 if cost_r < 0.25 and ctx["regime"] in ("trend", "konsolidacja") else 0,
         }
         veto = []
         if rr < MIN_RR:
-            veto.append(f"R/R {rr:.1f} < {MIN_RR:.0f}")
+            veto.append(f"R/R {rr:.1f} < {MIN_RR:.0f}" if ahead else "brak poziomu docelowego")
         if ctx["h1"] != want:
             veto.append("1H nie potwierdza")
         if ctx["h4"] != want:
@@ -331,13 +331,13 @@ def evaluate(ctx, m15, sym="BTCUSDT"):
         if ctx["div"] == -d:
             veto.append("dywergencja przeciwko")
         total = sum(points.values())
-        if not any(x[5] for x in m15[-21:]):       # brak wolumenu (forex, indeksy): skala bez niego
+        if not any(x[5] for x in m5[-21:]):       # brak wolumenu (forex, indeksy): skala bez niego
             total = round((total - points["wolumen"]) * 100 / 90)
         sig = {"side": side, "score": total, "points": points, "stop": stop,
                "tp1": c + d * risk, "tp2": c + d * max(MIN_RR, min(rr, 3.0)) * risk,
                "tp3": c + d * 3 * risk, "rr": rr, "veto": veto, "price": c,
                "atr": atr, "sweep": sweep, "vol_ok": v > avg_vol, "zones": inzone,
-               "trend_15m": t15, "regime": ctx["regime"]}
+               "trend_5m": t5, "regime": ctx["regime"]}
         if best is None or (not sig["veto"], sig["score"]) > (not best["veto"], best["score"]):
             best = sig
     return best
@@ -494,9 +494,11 @@ def group(rows):
             "śr. R": round(sum(r) / len(r), 2) if r else None}
 
 
-def backtest():
+def backtest(days_ago=0):
+    """Rok kończący się `days_ago` dni temu."""
+    until = time.time() - days_ago * 86400
     need = BACKTEST_DAYS * 288
-    data = {s: {tf: candles(s, tf, need * 300 // sec + 200) for tf, sec in TF.items()} for s in SYMBOLS}
+    data = {s: {tf: candles(s, tf, need * 300 // sec + 200, until) for tf, sec in TF.items()} for s in SYMBOLS}
     times = {s: {tf: [x[0] for x in data[s][tf]] for tf in TF} for s in SYMBOLS}
     index = {s: {x[0]: i for i, x in enumerate(data[s]["5m"])} for s in SYMBOLS}
     timeline = sorted({t for s in SYMBOLS for t in times[s]["5m"][-need:]})
@@ -698,7 +700,7 @@ def step(s):
             "symbol": sym, "decision": sig["side"] if status == "READY" else "NO TRADE",
             "score": sig["score"] if sig else 0, "kierunek": sig["side"] if sig else None,
             "trend_1d": ctx["d1"], "trend_4h": ctx["h4"], "trend_1h": ctx["h1"],
-            "trend_15m": sig["trend_15m"] if sig else None, "bos": ctx["bos"][1],
+            "trend_5m": sig["trend_5m"] if sig else None, "bos": ctx["bos"][1],
             "liquidity_sweep": sig["sweep"] if sig else False,
             "volume_confirmation": sig["vol_ok"] if sig else False,
             "momentum": f"RSI {ctx['rsi']:.0f}, ADX {ctx['adx']:.0f}, MACD {'+' if ctx['hist'] > 0 else '-'}",
@@ -721,7 +723,9 @@ def step(s):
     track_dd(b)
     s["history"] = (s["history"] + [[time.time(), equity(b)]])[-5000:]
     if time.time() - s["backtest_t"] > BACKTEST_EVERY or s.get("version") != VERSION:
-        s["backtest"], s["backtest_t"], s["version"] = backtest(), time.time(), VERSION
+        result = backtest()
+        result["older"] = backtest(BACKTEST_DAYS)["table"]     # poprzedni rok, kontrola
+        s["backtest"], s["backtest_t"], s["version"] = result, time.time(), VERSION
 
 
 # ---------- strona ----------
@@ -866,7 +870,7 @@ def render(s):
 <h3>Sygnały i odmowy</h3>{table(s.get('log', [])[-20:][::-1])}</section>
 <section class=tab data-tab=backtest><p class=dim>{BACKTEST_DAYS} dni, BTC/ETH/SOL, świece 5M, po prowizji i poślizgu.
 Policzony: {when(s['backtest_t']) if res else 'jeszcze nie'}. Bez kalendarza i AI.</p>
-<h3>Wyniki</h3>{table(res.get('table'))}<h3>Czy wynik się powtarza?</h3>{table(res.get('periods'))}
+<h3>Ostatni rok</h3>{table(res.get('table'))}<h3>Rok wcześniej (kontrola)</h3>{table(res.get('older'))}<h3>Czy wynik się powtarza?</h3>{table(res.get('periods'))}
 <h3>Które elementy działają (wariant próg 70)</h3>{table(res.get('elements'))}
 <h3>Kalibracja punktów</h3>{table(res.get('calib'))}
 <p class=dim>Wynik z przeszłości nie gwarantuje zysku.</p></section>
