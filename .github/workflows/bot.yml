@@ -1,7 +1,9 @@
 name: ai-trader
 on:
   schedule:
-   - cron: "*/1 * * * *"
+    - cron: "*/5 * * * *"
+  push:
+    paths: [bot.py, STOP, RESUME]
   workflow_dispatch:
 permissions:
   contents: write
@@ -20,12 +22,14 @@ jobs:
       - run: python3 bot.py --once
         env:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
       - name: Zapisz portfel
         run: |
           git config user.name "ai-trader"
           git config user.email "ai-trader@users.noreply.github.com"
           git add state.json
-          git diff --cached --quiet || (git commit -m "stan portfela" && git push)
+          git diff --cached --quiet || (git commit -m "stan portfela" && git pull --rebase && git push)
       - uses: actions/upload-pages-artifact@v3
         with:
           path: public
