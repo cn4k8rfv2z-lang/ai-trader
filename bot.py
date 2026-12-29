@@ -588,28 +588,85 @@ def fetch(sym):
     """Jeden "agent" na rynek: sam pobiera swoje dane."""
     try:
         get = candles if sym in SYMBOLS else yahoo
-        return {tf: get(sym, tf, 200) for tf in TF}
+        # zapas świec, żeby po przerwie odtworzyć do 48 h
+        counts = {"5m": 700, "1h": 260, "4h": 215, "1d": 205}
+        return {tf: get(sym, tf, counts[tf]) for tf in TF}
     except Exception as e:
         return e
 
 
+def context_at(data, t):
+    """Kontekst tylko ze świec zamkniętych do chwili t (bez podglądania przyszłości)."""
+    cut = {tf: data[tf][:bisect.bisect_right([x[0] for x in data[tf]], t)][-200:] for tf in ("1d", "4h", "1h")}
+    if min(len(v) for v in cut.values()) < 55:
+        return None
+    return context(cut["1d"], cut["4h"], cut["1h"])
+
+
+def add_log(s, t, sym, status, score, why):
+    late = " (nadrobione)" if time.time() - t > 900 else ""
+    s["log"] = (s.get("log", []) + [{"czas": time.strftime("%d.%m %H:%M", time.gmtime(t)), "para": sym,
+                                     "status": status, "punkty": score, "powód": why + late}])[-50:]
+
+
+def try_entry(s, sym, ctx, sig, t):
+    """Wejście po zamknięciu świecy z chwili t."""
+    b = s["book"]
+    if sym in b["open"]:
+        return "WAIT", "pozycja już otwarta"
+    event = blackout(t)
+    ok, why = (False, f"kalendarz: {event}") if event else ai_check(sym, ctx, sig)
+    if not ok:
+        return "REJECTED", why
+    refusal = open_position(b, sym, sig, sig["price"], t)
+    return ("REJECTED", refusal) if refusal else ("READY", why)
+
+
+def replay(s, ready):
+    """Przechodzi po kolei, czasowo, przez wszystkie świece 5M opuszczone od ostatniego uruchomienia."""
+    b, missed, cache = s["book"], [], {}
+    for sym, data in ready.items():
+        seen, m5 = s["last"].get(sym), data["5m"]
+        missed += [(x[0], sym, i) for i, x in enumerate(m5[:-1]) if seen and x[0] > seen]
+    for t, sym, i in sorted(missed):
+        data = ready[sym]
+        candle = data["5m"][i]
+        roll_day(b, t)
+        manage(b, sym, candle)
+        key = (sym,) + tuple(bisect.bisect_right([x[0] for x in data[tf]], t) for tf in ("1d", "4h", "1h"))
+        if key not in cache:
+            cache[key] = context_at(data, t)
+        ctx = cache[key]
+        if not ctx or i < 60:
+            continue
+        reversal(b, sym, ctx, candle[4], t)
+        sig = evaluate(ctx, data["5m"][max(0, i - 99):i + 1], sym)
+        if sig and not sig["veto"] and sig["score"] >= MIN_SCORE:
+            status, why = try_entry(s, sym, ctx, sig, t)
+            if status != "WAIT":
+                add_log(s, t, sym, status, sig["score"], why)
+        track_dd(b)
+
+
 def step(s):
-    b, errors = s["book"], []
+    b, errors, ready = s["book"], [], {}
     with ThreadPoolExecutor(max_workers=len(MARKETS)) as pool:
         fetched = dict(zip(MARKETS, pool.map(fetch, MARKETS)))
     for sym, data in fetched.items():
         if isinstance(data, Exception):
             errors.append(f"{sym}: {type(data).__name__}")
-            continue
-        if min(len(data[tf]) for tf in TF) < 55:
+        elif min(len(data[tf]) for tf in TF) < 55:
             errors.append(f"{sym}: za mało danych")
-            continue
+        else:
+            ready[sym] = data
+    replay(s, ready)
+    for sym, data in ready.items():
         m5 = data["5m"]
         seen = s["last"].get(sym)
-        roll_day(b, time.time())
-        for x in m5:
-            if seen and x[0] > seen:
-                manage(b, sym, x)
+        fresh = seen != m5[-1][0]
+        roll_day(b, m5[-1][0])
+        if seen and m5[-1][0] > seen:
+            manage(b, sym, m5[-1])
         b["marks"][sym] = m5[-1][4]
         s["last"][sym] = m5[-1][0]
         p = b["open"].get(sym)
@@ -621,7 +678,10 @@ def step(s):
                                   "market_regime": "-", "reason": "rynek zamknięty lub stare dane",
                                   "decision_status": "WAIT"}
             continue
-        ctx = context(data["1d"], data["4h"], data["1h"])
+        ctx = context_at(data, m5[-1][0])
+        if not ctx:
+            errors.append(f"{sym}: za mało danych")
+            continue
         reversal(b, sym, ctx, m5[-1][4], m5[-1][0])
         sig = evaluate(ctx, m5[-100:], sym)
         status, why = "WAIT", "brak setupu"
@@ -630,17 +690,10 @@ def step(s):
                 status, why = "REJECTED", ", ".join(sig["veto"])
             elif sig["score"] < MIN_SCORE:
                 why = f"punktacja {sig['score']} < {MIN_SCORE}"
-            elif seen != m5[-1][0] and sym not in b["open"]:
-                event = blackout(time.time())
-                ok, why = (False, f"kalendarz: {event}") if event else ai_check(sym, ctx, sig)
-                if ok:
-                    refusal = open_position(b, sym, sig, m5[-1][4], m5[-1][0])
-                    status, why = ("REJECTED", refusal) if refusal else ("READY", why)
-                else:
-                    status = "REJECTED"
+            elif fresh:
+                status, why = try_entry(s, sym, ctx, sig, m5[-1][0])
         if status != "WAIT":
-            s["log"] = (s.get("log", []) + [{"czas": time.strftime("%d.%m %H:%M", time.gmtime()),
-                        "para": sym, "status": status, "punkty": sig["score"], "powód": why}])[-50:]
+            add_log(s, m5[-1][0], sym, status, sig["score"], why)
         s["analysis"][sym] = {
             "symbol": sym, "decision": sig["side"] if status == "READY" else "NO TRADE",
             "score": sig["score"] if sig else 0, "kierunek": sig["side"] if sig else None,
