@@ -8,7 +8,7 @@ Wyłącznik awaryjny: utwórz w repozytorium plik STOP (usuń go, żeby wznowić
 import bisect, calendar, html, json, os, random, time, urllib.parse, urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
-VERSION = "8.0"
+VERSION = "8.1"
 SYMBOLS = ["BTCUSDT", "ETHUSDT", "SOLUSDT"]
 FOREX = ["EURUSD=X", "GBPUSD=X", "AUDUSD=X", "NZDUSD=X"]   # tylko pary kwotowane w USD
 OTHER = ["GC=F", "^GSPC", "^NDX", "^DJI"]                   # złoto, S&P 500, Nasdaq 100, Dow
@@ -420,7 +420,7 @@ def open_position(b, sym, sig, price, t, min_score=MIN_SCORE):
     notify(b, f"Otwarto {sig['side']} {NAMES.get(sym, sym)} po {num(entry)}, SL {num(sig['stop'])}, "
               f"{sig['score']} pkt ({when(t)})")
     b["open"][sym] = {"regime": sig.get("regime"), "chart": list(sig.get("pre") or []), "fills": [],
-                      "eq0": eq, "d": d, "side": sig["side"], "entry": entry, "qty": qty, "stop": sig["stop"],
+                      "eq0": eq, "no_tp1": sig.get("no_tp1", False), "d": d, "side": sig["side"], "entry": entry, "qty": qty, "stop": sig["stop"],
                       "tp1": entry + d * risk, "tp2": entry + d * 2 * risk, "tp3": entry + d * far * risk,
                       "stop0": sig["stop"], "r": risk, "q0": qty, "hit": 0, "risk_usd": qty * risk, "t": t,
                       "pnl": -qty * entry * fee, "score": sig["score"],
@@ -470,7 +470,8 @@ def manage(b, sym, candle):
         return
     if p["hit"] == 0 and d * (best - p["tp1"]) >= 0:
         p["hit"], p["stop"] = 1, p["entry"]
-        close_part(b, sym, p["q0"] / 3, p["tp1"], "TP1", t)
+        if not p.get("no_tp1"):              # wariant testowy: na TP1 tylko SL na wejście
+            close_part(b, sym, p["q0"] / 3, p["tp1"], "TP1", t)
     if p["hit"] == 1 and d * (best - p["tp2"]) >= 0:
         p["hit"], p["stop"] = 2, p["tp1"]
         close_part(b, sym, p["q0"] / 3, p["tp2"], "TP2", t)
@@ -526,12 +527,40 @@ def widen(sig):
     return {**sig, "stop": sig["price"] - d * 1.8 * abs(sig["price"] - sig["stop"])}
 
 
+def range_only(sig):
+    return sig if sig["regime"] == "konsolidacja" else {**sig, "veto": sig["veto"] + ["rynek nie jest boczny"]}
+
+
+def compare(new, old):
+    """Które warianty są lepsze od obecnej strategii w OBU latach."""
+    before = {x["wariant"]: x for x in old or []}
+    now = {x["wariant"]: x for x in new or []}
+    if LIVE not in now or LIVE not in before:
+        return "Porównanie pojawi się po policzeniu backtestu."
+    out = []
+    for name, x in now.items():
+        y = before.get(name)
+        if name in (LIVE, "próg 70") or not y:
+            continue
+        if x["wynik %"] > now[LIVE]["wynik %"] and y["wynik %"] > before[LIVE]["wynik %"]:
+            note = "zarabia w obu latach" if min(x["wynik %"], y["wynik %"]) > 0 else "nadal nie zarabia w obu latach"
+            if min(x["transakcje"], y["transakcje"]) < 30:
+                note += ", mało transakcji"
+            out.append(f"{name} ({note})")
+    return ("Lepsze od obecnej w obu latach: " + "; ".join(out) + "." if out
+            else "Żadna poprawka nie jest lepsza od obecnej w obu latach.")
+
+
 LIVE = "na żywo (80)"
 VARIANTS = {   # nazwa: (próg, zmiana sygnału)
     LIVE: (MIN_SCORE, lambda g: g),
     "próg 70": (70, lambda g: g),
     "szerszy SL": (MIN_SCORE, widen),
     "bez nowych reguł": (MIN_SCORE, lambda g: {**g, "legacy": True}),
+    # poprawki obecnej strategii do sprawdzenia (handel na żywo ich jeszcze nie używa)
+    "tylko rynek boczny": (MIN_SCORE, lambda g: range_only(g)),
+    "bez zamykania na TP1": (MIN_SCORE, lambda g: {**g, "no_tp1": True}),
+    "boczny + szerszy SL": (MIN_SCORE, lambda g: range_only(widen(g))),
 }
 
 
@@ -1206,7 +1235,7 @@ def render(s):
 Blokadę po spadku 10% zdejmuje plik RESUME (potem go usuń).</p></section>
 <section class=tab data-tab=backtest><p class=dim>{BACKTEST_DAYS} dni, BTC/ETH/SOL, świece 5M, po prowizji i poślizgu.
 Policzony: {when(s['backtest_t']) if res else 'jeszcze nie'}. Bez kalendarza, AI, spreadu, fundingu i blokady po spadku 10%.</p>
-<h3>Ostatni rok</h3>{table(res.get('table'))}<h3>Rok wcześniej (kontrola)</h3>{table(res.get('older'))}
+<p><b>{e(compare(res.get('table'), res.get('older')))}</b></p><h3>Ostatni rok</h3>{table(res.get('table'))}<h3>Rok wcześniej (kontrola)</h3>{table(res.get('older'))}
 <h3>Czy wynik się powtarza?</h3>{table(res.get('periods'))}<h3>Monte Carlo</h3>{mc_html}
 <h3>Które elementy działają (wariant próg 70)</h3>{table(res.get('elements'))}
 <h3>Kalibracja punktów</h3>{table(res.get('calib'))}<h3>Wersje strategii</h3>{table(versions)}
