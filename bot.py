@@ -8,8 +8,8 @@ Wyłącznik awaryjny: utwórz w repozytorium plik STOP (usuń go, żeby wznowić
 import bisect, calendar, html, json, os, random, time, urllib.parse, urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
-VERSION = "8.1"
-SYMBOLS = ["BTCUSDT", "ETHUSDT", "SOLUSDT"]
+VERSION = "8.2"
+SYMBOLS = ["BTCUSDT", "ETHUSDT", "SOLUSDT", "XRPUSDT", "BNBUSDT", "ADAUSDT", "DOGEUSDT"]
 FOREX = ["EURUSD=X", "GBPUSD=X", "AUDUSD=X", "NZDUSD=X"]   # tylko pary kwotowane w USD
 OTHER = ["GC=F", "^GSPC", "^NDX", "^DJI"]                   # złoto, S&P 500, Nasdaq 100, Dow
 MARKETS = SYMBOLS + FOREX + OTHER
@@ -18,7 +18,7 @@ START = 10_000.0
 RISK = 0.005            # 0,5% kapitału na transakcję
 DAY_LOSS = 0.02         # po -2% w ciągu dnia brak nowych pozycji
 MAX_OPEN = 3
-MAX_SAME_SIDE = 2       # BTC, ETH i SOL są mocno skorelowane
+MAX_SAME_SIDE = 2       # krypto są mocno skorelowane
 MIN_SCORE = 80
 MIN_RR = 2.0
 FEE, SLIP = 0.001, 0.0005
@@ -845,6 +845,9 @@ def replay(s, ready):
         track_dd(b)
 
 
+CHARTS = {}                 # świece rynków spoza Binance, dla zakładki Wykresy
+
+
 def step(s):
     b, errors, ready = s["book"], [], {}
     b["record"] = True
@@ -861,6 +864,8 @@ def step(s):
             errors.append(f"{sym}: za mało danych")
         else:
             ready[sym] = data
+            if sym not in SYMBOLS:
+                CHARTS[sym] = {tf: [list(x[:6]) for x in data[tf][-n:]] for tf, n in (("5m", 400), ("1h", 260))}
     replay(s, ready)
     for sym, data in ready.items():
         m5 = data["5m"]
@@ -961,7 +966,8 @@ button.on{background:#7c3aed}.tab{display:none}.tab.on{display:block}
 .scroll{overflow-x:auto}table{border-collapse:collapse}td,th{padding:5px 8px;text-align:left;white-space:nowrap;border-bottom:1px solid #35204d}
 .heat td{text-align:center;min-width:44px}
 pre{overflow-x:auto;font-size:12px}svg{width:100%;background:#241238;border-radius:12px}
-.chart{height:380px}.warn{color:#fca5a5}a,summary{color:#c084fc}
+.chart{height:420px}.wrap{position:relative}#profile{position:absolute;left:0;top:0;width:100%;height:100%;pointer-events:none;z-index:3}
+label{margin-right:10px;white-space:nowrap}.warn{color:#fca5a5}a,summary{color:#c084fc}
 .bar{display:inline-block;height:8px;background:#7c3aed;border-radius:4px;vertical-align:middle}
 .tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:8px}
 .tiles .card{margin:0}.tiles b{display:block;font-size:20px;color:#c084fc}
@@ -999,23 +1005,150 @@ function makeChart(el){
  return {chart,series};
 }
 const addLines=(series,list)=>list.filter(x=>x[1]!=null).map(([title,price,color])=>series.createPriceLine({title,price,color}));
+const isCrypto=s=>data().symbols.includes(s);
+let candles=[], extra=[], sym0='', tick=null;
+const precision=p=>p>=100?2:p>=1?4:5;
+function setPrecision(series,p){const n=precision(p);series.applyOptions({priceFormat:{type:'price',precision:n,minMove:Math.pow(10,-n)}})}
+function emaList(v,n){const k=2/(n+1);let e=v[0];return v.map(x=>e=x*k+e*(1-k))}
+function rsiValue(v,n=14){let up=0,dn=0;for(let i=1;i<v.length;i++){const d=v[i]-v[i-1];up=(up*(n-1)+Math.max(d,0))/n;dn=(dn*(n-1)+Math.max(-d,0))/n}return dn?100-100/(1+up/dn):100}
+function structure(c,w=3){
+ const highs=[],lows=[],events=[];let hi=null,lo=null,dir=0;
+ for(let i=0;i<c.length;i++){
+  const j=i-w;
+  if(j>=w){const near=c.slice(j-w,j+w+1);
+   if(c[j].high===Math.max(...near.map(x=>x.high))){hi={i:j,p:c[j].high};highs.push(hi)}
+   if(c[j].low===Math.min(...near.map(x=>x.low))){lo={i:j,p:c[j].low};lows.push(lo)}}
+  if(hi&&c[i].close>hi.p){events.push({from:hi.i,to:i,p:hi.p,d:1,name:dir===-1?'CHoCH':'BOS'});dir=1;hi=null}
+  if(lo&&c[i].close<lo.p){events.push({from:lo.i,to:i,p:lo.p,d:-1,name:dir===1?'CHoCH':'BOS'});dir=-1;lo=null}
+ }
+ return {highs,lows,events,dir};
+}
+function profile(c,bins=24){
+ const top=Math.max(...c.map(x=>x.high)),bottom=Math.min(...c.map(x=>x.low)),step=(top-bottom)/bins||1;
+ const up=Array(bins).fill(0),dn=Array(bins).fill(0);
+ c.forEach(x=>{const k=Math.min(bins-1,Math.floor(((x.high+x.low+x.close)/3-bottom)/step));(x.close>=x.open?up:dn)[k]+=x.volume||0});
+ const total=up.map((v,i)=>v+dn[i]),max=Math.max(...total);
+ return {bottom,step,up,dn,total,max,poc:max?bottom+(total.indexOf(max)+.5)*step:null};
+}
+function line(points,color,width=1,style=0){
+ const s=live.chart.addLineSeries({color,lineWidth:width,lineStyle:style,priceLineVisible:false,lastValueVisible:false,crosshairMarkerVisible:false,autoscaleInfoProvider:()=>null});
+ s.setData(points);extra.push(s);
+}
+function clearOverlays(){extra.forEach(s=>live.chart.removeSeries(s));extra=[];live.series.setMarkers([])}
+function overlays(){
+ if(!live||candles.length<30) return;
+ clearOverlays();
+ const c=candles.slice(-500),n=c.length,st=structure(c),close=c[n-1].close;
+ const marks=[];
+ if($('ovS').checked) st.events.slice(-8).forEach(e=>{
+  const color=e.d===1?'#4ade80':'#f87171';
+  line([{time:c[e.from].time,value:e.p},{time:c[e.to].time,value:e.p}],color);
+  marks.push({time:c[e.to].time,position:e.d===1?'aboveBar':'belowBar',shape:e.d===1?'arrowUp':'arrowDown',color,text:e.name});
+ });
+ live.series.setMarkers(marks);
+ if($('ovT').checked) [st.highs,st.lows].forEach(list=>{
+  const big=list.filter((p,k)=>p.i>=n-200);
+  if(big.length<2) return;
+  const b=big[big.length-1];
+  const a=[...big].reverse().find(p=>b.i-p.i>=20)||big[0];
+  if(a.i===b.i) return;
+  const end=a.p+(b.p-a.p)*(n-1-a.i)/(b.i-a.i);
+  line([{time:c[a.i].time,value:a.p},{time:c[n-1].time,value:end}],'#e9d5ff',2);
+ });
+ verdict(c,st);
+}
+function verdict(c,st){
+ const v=c.map(x=>x.close),close=v[v.length-1],fast=emaList(v,50),slow=emaList(v,200),r=rsiValue(v);
+ const view=(data().views||{})[$('sym').value]||{};
+ const res=st.highs.map(x=>x.p).filter(p=>p>close).sort((a,b)=>a-b)[0];
+ const sup=st.lows.map(x=>x.p).filter(p=>p<close).sort((a,b)=>b-a)[0];
+ const word=x=>x>0?'w górę':x<0?'w dół':'neutralnie';
+ const items=[['ostatnie wybicie struktury',st.dir],
+  ['średnie 50 i 200',Math.sign(fast[fast.length-1]-slow[slow.length-1])],
+  ['cena wobec średniej 50',Math.sign(close-fast[fast.length-1])],
+  ['RSI '+r.toFixed(0),r>55?1:r<45?-1:0],
+  ['trend 4H według robota',view.h4==='UP'?1:view.h4==='DOWN'?-1:0]];
+ const sum=items.reduce((a,x)=>a+x[1],0),up=items.filter(x=>x[1]>0).length,down=items.filter(x=>x[1]<0).length;
+ const head=sum>=3?'▲ Przewaga w górę':sum<=-3?'▼ Przewaga w dół':'◆ Brak wyraźnego kierunku';
+ const prof=profile(c);
+ const out=$('verdict');out.replaceChildren();
+ const add=(tag,text,cls)=>{const el=document.createElement(tag);el.textContent=text;if(cls)el.className=cls;out.appendChild(el)};
+ add('b',head+' ('+up+' za wzrostem, '+down+' za spadkiem z '+items.length+')');
+ items.forEach(x=>add('div',x[0]+': '+word(x[1]),'dim'));
+ if(res) add('div','Scenariusz w górę: zamknięcie powyżej '+fmt(res)+'.');
+ if(sup) add('div','Scenariusz w dół: zamknięcie poniżej '+fmt(sup)+'.');
+ if(prof.poc) add('div','Najwięcej obrotu przy '+fmt(prof.poc)+'.');
+ if(view.score!=null) add('div','Ocena setupu robota: '+view.score+'/100'+(view.side?' ('+view.side+')':'')+'. '+view.reason,'dim');
+ add('div','To opis wykresu, nie przepowiednia. Robot nie otwiera pozycji na podstawie tej ramki.','dim');
+}
+function drawProfile(){
+ const cv=$('profile');
+ if(!live||tab!=='wykresy') return;
+ const box=$('chart'),ratio=window.devicePixelRatio||1,w=box.clientWidth,h=box.clientHeight;
+ if(cv.width!==Math.round(w*ratio)||cv.height!==Math.round(h*ratio)){cv.width=Math.round(w*ratio);cv.height=Math.round(h*ratio)}
+ const g=cv.getContext('2d');g.setTransform(ratio,0,0,ratio,0,0);g.clearRect(0,0,w,h);
+ if(!$('ovP').checked||candles.length<30) return;
+ const p=profile(candles.slice(-500));if(!p.max) return;
+ const right=live.chart.timeScale().width();
+ p.total.forEach((total,i)=>{
+  const a=live.series.priceToCoordinate(p.bottom+(i+1)*p.step),b=live.series.priceToCoordinate(p.bottom+i*p.step);
+  if(a==null||b==null||!total) return;
+  const len=total/p.max*right*0.3,green=len*p.up[i]/total,height=Math.max(1,b-a-1);
+  g.fillStyle='rgba(74,222,128,.28)';g.fillRect(right-len,a,green,height);
+  g.fillStyle='rgba(192,132,252,.28)';g.fillRect(right-len+green,a,len-green,height);
+ });
+}
+async function loadCandles(sym,iv){
+ if(isCrypto(sym)){
+  const rows=await (await fetch(`https://data-api.binance.vision/api/v3/klines?symbol=${sym}&interval=${iv}&limit=500`)).json();
+  return rows.map(k=>({...bar(k[0]/1000,k[1],k[2],k[3],k[4]),volume:+k[5]}));
+ }
+ const all=await (await fetch('charts.json?t='+Date.now(),{cache:'no-store'})).json();
+ const sec={'5m':300,'15m':900,'1h':3600}[iv], src=(all[sym]||{})[iv==='1h'?'1h':'5m']||[];
+ const groups=new Map();
+ src.forEach(k=>{const t=Math.floor((k[0]-1)/sec)*sec, g=groups.get(t);
+  if(!g) groups.set(t,{t,o:k[1],h:k[2],l:k[3],c:k[4],v:k[5]});
+  else{g.h=Math.max(g.h,k[2]);g.l=Math.min(g.l,k[3]);g.c=k[4];g.v+=k[5]}});
+ return [...groups.values()].sort((a,b)=>a.t-b.t).map(g=>({...bar(g.t,g.o,g.h,g.l,g.c),volume:g.v}));
+}
 async function draw(){
  if(!window.LightweightCharts){$('chartmsg').textContent='Nie udało się załadować biblioteki wykresów.';return}
- const sym=$('sym').value, iv=$('iv').value, mine=++gen;
+ const sym=$('sym').value, crypto=isCrypto(sym), mine=++gen;
+ $('iv').options[0].disabled=!crypto;
+ if(!crypto&&$('iv').value==='1m') $('iv').value='5m';
+ const iv=$('iv').value, key=sym+iv;
  if(socket) socket.close();
  live=live||makeChart($('chart'));
  try{
-  const rows=await (await fetch(`https://data-api.binance.vision/api/v3/klines?symbol=${sym}&interval=${iv}&limit=500`)).json();
+  const rows=await loadCandles(sym,iv);
   if(mine!==gen) return;
-  live.series.setData(rows.map(k=>bar(k[0]/1000,k[1],k[2],k[3],k[4]))); live.chart.timeScale().scrollToRealTime();
+  if(!rows.length) throw new Error('empty');
+  candles=rows;
+  clearOverlays();
+  setPrecision(live.series,rows[rows.length-1].close);
+  live.series.setData(rows);
+  if(key!==sym0){live.chart.timeScale().setVisibleLogicalRange({from:rows.length-110,to:rows.length+6});sym0=key}
   lines.forEach(l=>live.series.removePriceLine(l));
   const p=data().open[sym];
   lines=p?addLines(live.series,[['wejście',p.entry,'#c084fc'],['SL',p.stop,'#f87171'],['TP1',p.tp1,'#4ade80'],['TP2',p.tp2,'#4ade80'],['TP3',p.tp3,'#4ade80']]):[];
-  $('chartmsg').textContent='';
+  overlays();
+  $('chartmsg').textContent=crypto?'':'Dane z ostatniego uruchomienia robota (bez ruchu na żywo).';
+  if(!tick) tick=setInterval(drawProfile,300);
+  if(!crypto) return;
   socket=new WebSocket(`wss://data-stream.binance.vision/ws/${sym.toLowerCase()}@kline_${iv}`);
-  socket.onmessage=e=>{const k=JSON.parse(e.data).k; if(mine===gen) live.series.update(bar(k.t/1000,k.o,k.h,k.l,k.c))};
+  socket.onmessage=e=>{
+   const k=JSON.parse(e.data).k; if(mine!==gen) return;
+   const x={...bar(k.t/1000,k.o,k.h,k.l,k.c),volume:+k.v};
+   if(candles.length&&candles[candles.length-1].time===x.time) candles[candles.length-1]=x; else candles.push(x);
+   live.series.update(x);
+   if(k.x) overlays();
+  };
   socket.onclose=()=>setTimeout(()=>{if(mine===gen) draw()},3000);
- }catch(e){$('chartmsg').textContent='Nie udało się pobrać wykresu.'}
+ }catch(e){
+  if(mine!==gen) return;
+  console.log('chart',e.message);candles=[];clearOverlays();live.series.setData([]);$('verdict').replaceChildren();
+  $('chartmsg').textContent='Nie udało się pobrać wykresu.';
+ }
 }
 function fillTrades(){
  const list=read('trades'), sel=$('trade'), keep=sel.value;
@@ -1028,6 +1161,7 @@ function replay(){
  if(!t||!window.LightweightCharts) return;
  if(replayChart) replayChart.chart.remove();
  replayChart=makeChart($('rchart'));
+ setPrecision(replayChart.series,t.entry);
  const seen=new Set(), bars=t.chart.map(c=>bar(...c)).filter(b=>!seen.has(b.time)&&seen.add(b.time)).sort((a,b)=>a.time-b.time);
  replayChart.series.setData(bars);
  const up=t.side==='LONG';
@@ -1048,10 +1182,11 @@ async function reload(){
   for(const id of ['top','pages']) $(id).replaceWith(doc.getElementById(id));
   opened.forEach(id=>{if($(id))$(id).open=true});
   fillTrades(); show();
+  if(tab==='wykresy'){ if(!isCrypto($('sym').value)) draw(); else overlays() }
  }catch(e){}
 }
 document.querySelectorAll('nav button').forEach(n=>n.onclick=()=>go(n.dataset.go));
-$('sym').onchange=$('iv').onchange=draw; $('trade').onchange=replay;
+$('sym').onchange=$('iv').onchange=draw; $('ovS').onchange=$('ovT').onchange=$('ovP').onchange=overlays; $('trade').onchange=replay;
 show(); go(tab); prices(); setInterval(reload,60000);
 """
 
@@ -1193,12 +1328,15 @@ def render(s):
 
     book = blob({"cash": b["cash"], "open": {k: {x: p[x] for x in ("d", "entry", "qty", "stop", "tp1", "tp2", "tp3") if x in p}
                                              for k, p in b["open"].items()},
-                 "marks": b["marks"], "symbols": SYMBOLS, "run": time.time()})
+                 "marks": b["marks"], "symbols": SYMBOLS, "run": time.time(),
+                 "views": {a["symbol"]: {"h4": a.get("trend_4h"), "score": a.get("score"), "side": a.get("kierunek"),
+                                         "reason": a.get("reason")} for a in analysis}})
     buttons = "".join(f"<button data-go={k}>{v}</button>" for k, v in (
         ("pulpit", "Pulpit"), ("skaner", "Skaner"), ("wykresy", "Wykresy"), ("replay", "Replay"),
         ("dziennik", "Dziennik"), ("wyniki", "Wyniki"), ("ryzyko", "Ryzyko"), ("backtest", "Backtest"),
         ("kalendarz", "Kalendarz")))
-    options = "".join(f"<option>{x}</option>" for x in SYMBOLS)
+    options = "".join(f'<optgroup label="{g}">' + "".join(f'<option value="{e(x)}">{e(name(x))}</option>' for x in group_) + "</optgroup>"
+                      for g, group_ in (("Krypto (na żywo)", SYMBOLS), ("Forex", FOREX), ("Złoto i indeksy", OTHER)))
     return f"""<!doctype html><html lang=pl><meta charset=utf-8>
 <meta name=viewport content="width=device-width,initial-scale=1"><title>AI Trader</title>
 <style>{PAGE_CSS}</style>
@@ -1207,8 +1345,12 @@ def render(s):
 <div class=dim id=live></div><div id=warn class=warn></div><nav>{buttons}</nav>
 <section class=tab data-tab=wykresy><select id=sym>{options}</select>
 <select id=iv><option>1m</option><option selected>5m</option><option>15m</option><option>1h</option></select>
-<p id=chartmsg class=dim></p><div id=chart class=chart></div>
-<p class=dim>Świece na żywo z Binance (tylko krypto). Linie: wejście, SL i TP otwartej pozycji.</p></section>
+<p><label><input type=checkbox id=ovS checked> BOS/CHoCH</label><label><input type=checkbox id=ovT checked> linie trendu</label>
+<label><input type=checkbox id=ovP checked> wolumen</label></p>
+<p id=chartmsg class=dim></p><div class=wrap><div id=chart class=chart></div><canvas id=profile></canvas></div>
+<div class=card id=verdict></div>
+<p class=dim>Białe linie to kanał trendu, zielone i czerwone to wybicia (BOS) i zmiany charakteru (CHoCH),
+słupki po prawej to wolumen według ceny (forex i indeksy go nie mają). Poziome linie z opisem: otwarta pozycja.</p></section>
 <section class=tab data-tab=replay><select id=trade style=max-width:100%></select><p id=why></p>
 <div id=rchart class=chart></div></section>
 <div id=pages>
@@ -1228,12 +1370,12 @@ def render(s):
 <h3>Analizator: najlepsze warunki</h3>{table(found.get('best'))}<h3>Najgorsze warunki</h3>{table(found.get('worst'))}{note}
 <p class=dim>Analizator niczego sam nie zmienia. Przy wielu porównaniach część „dobrych” warunków to przypadek.</p>
 <h3>Heatmapa (średnie R, pod spodem liczba transakcji)</h3>{heat_table(res.get('heat'))}
-<p class=dim>Z backtestu. Komórki z mniej niż 5 transakcjami są wyblakłe. Forex i indeksy są tylko w wynikach na żywo.</p></section>
+<p class=dim>Z backtestu (tylko krypto). Komórki z mniej niż 5 transakcjami są wyblakłe. Forex i indeksy są tylko w wynikach na żywo.</p></section>
 <section class=tab data-tab=ryzyko><h3>Ryzyko</h3>{risk_tiles}{switch}
 <p class=dim>Po utworzeniu pliku STOP robot uruchamia się sam, zamyka pozycje i nie otwiera nowych. Trwa to zwykle kilka minut
 (dłużej, jeśli właśnie liczy backtest).
 Blokadę po spadku 10% zdejmuje plik RESUME (potem go usuń).</p></section>
-<section class=tab data-tab=backtest><p class=dim>{BACKTEST_DAYS} dni, BTC/ETH/SOL, świece 5M, po prowizji i poślizgu.
+<section class=tab data-tab=backtest><p class=dim>{BACKTEST_DAYS} dni, 7 krypto, świece 5M, po prowizji i poślizgu.
 Policzony: {when(s['backtest_t']) if res else 'jeszcze nie'}. Bez kalendarza, AI, spreadu, fundingu i blokady po spadku 10%.</p>
 <p><b>{e(compare(res.get('table'), res.get('older')))}</b></p><h3>Ostatni rok</h3>{table(res.get('table'))}<h3>Rok wcześniej (kontrola)</h3>{table(res.get('older'))}
 <h3>Czy wynik się powtarza?</h3>{table(res.get('periods'))}<h3>Monte Carlo</h3>{mc_html}
@@ -1268,6 +1410,8 @@ def main():
     with open("state.json", "w", encoding="utf-8") as f:
         json.dump(s, f)
     os.makedirs("public", exist_ok=True)
+    with open("public/charts.json", "w", encoding="utf-8") as f:
+        json.dump(CHARTS, f, separators=(",", ":"))
     with open("public/index.html", "w", encoding="utf-8") as f:
         f.write(render(s))
 
