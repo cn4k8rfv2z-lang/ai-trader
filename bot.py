@@ -97,7 +97,7 @@ def yahoo_chart(sym, interval, spans):
 def yahoo(sym, tf, count):
     """Forex, złoto i indeksy (nieoficjalne API Yahoo, bywa opóźnione)."""
     interval, spans = {"5m": ("5m", ("5d", "1mo", "60d")), "1h": ("60m", ("6mo", "1y")),
-                       "4h": ("60m", ("6mo", "1y")), "1d": ("1d", ("2y", "5y"))}[tf]
+                       "4h": ("60m", ("6mo", "1y")), "1d": ("1d", ("5y", "2y"))}[tf]
     r = yahoo_chart(sym, interval, spans)
     q, step_s, rows = r["indicators"]["quote"][0], TF["1h" if tf == "4h" else tf], []
     for t, o, h, l, c, v in zip(r["timestamp"], q["open"], q["high"], q["low"], q["close"], q["volume"]):
@@ -652,7 +652,7 @@ def backtest(days_ago=0, detail=True):
 HOG = "HE=F"
 
 
-HOG_BARS = []               # dzienne świece z 5 lat, tylko do wykresu
+HOG_BARS = {}               # świece do wykresu w zakładce Świnie
 
 
 def hog_rows(interval, spans, sec):
@@ -725,9 +725,14 @@ def update_hog(s):
         except Exception as e:
             hog["error"] = f"{type(e).__name__}: {e}"
     try:
-        HOG_BARS[:] = [list(x[:6]) for x in hog_rows("1d", ("5y", "2y"), 86400)]
+        HOG_BARS["1d"] = [list(x[:6]) for x in hog_rows("1d", ("5y", "2y"), 86400)][-1250:]
     except Exception:
         pass
+    for tf, interval, spans, sec in (("15m", "15m", ("60d", "1mo"), 900), ("1h", "60m", ("2y", "1y"), 3600)):
+        try:
+            HOG_BARS[tf] = [list(x[:6]) for x in hog_rows(interval, spans, sec)][-1200:]
+        except Exception:
+            pass
 
 
 def hog_result(res, title, note):
@@ -746,13 +751,18 @@ def hog_result(res, title, note):
     return out
 
 
+INTERVALS = (("15m", "15 minut"), ("30m", "30 minut"), ("1h", "1 godzina"), ("2h", "2 godziny"),
+             ("4h", "4 godziny"), ("1d", "1 dzień"), ("1w", "1 tydzień"), ("1M", "1 miesiąc"))
+
+
 def hog_page(s):
     b, hog = s["book"], s.get("hog") or {}
     res, a = hog.get("res") or {}, s["analysis"].get(HOG)
-    chart = ("<div id=hiv><button data-iv=d>1 dzień</button> <button data-iv=w class=on>1 tydz.</button> "
-             "<button data-iv=m>1 mies.</button></div><p id=hinfo class=dim></p><div id=hchart class=chart></div>"
-             "<p class=dim>Żółta linia: średnia z 20 świec, niebieska: z 50. Słupki na dole to wolumen. "
-             "Dotknij świecy, żeby zobaczyć jej ceny.</p>"
+    options = "".join(f"<option value={v}{' selected' if v == '1d' else ''}>{n}</option>" for v, n in INTERVALS)
+    chart = (f"<label>Interwał <select id=hsel>{options}</select></label><p id=hinfo class=dim></p>"
+             "<div id=hchart class=chart></div>"
+             "<p class=dim>Słupki na dole to wolumen. Żółta linia: średnia z 20 świec, niebieska: z 50. "
+             "Dotknij świecy, żeby zobaczyć jej ceny i wolumen.</p>"
              f"<script type=\"application/json\" id=hogbars>{json.dumps(HOG_BARS)}</script>") if HOG_BARS else \
         "<p class=dim>Brak danych do wykresu.</p>"
     now = (f"<div class=card><b>{a['score']}/100</b> · {e(a['decision_status'])}<br><span class=dim>1D {a['trend_1d']} · "
@@ -920,6 +930,8 @@ def fetch(sym):
         get = candles if sym in SYMBOLS else yahoo
         # zapas świec, żeby po przerwie odtworzyć do 48 h
         counts = {"5m": 700, "1h": 260, "4h": 215, "1d": 205}
+        if sym not in SYMBOLS:              # dłuższa historia dla wykresów
+            counts.update({"5m": 900, "1h": 1000, "1d": 1250})
         return {tf: get(sym, tf, counts[tf]) for tf in TF}
     except Exception as e:
         return e
@@ -985,7 +997,7 @@ def replay(s, ready):
 CHARTS = {}                 # świece rynków spoza Binance, dla zakładki Wykresy
 
 
-CHART_BARS = (("5m", 400), ("1h", 260), ("1d", 250))
+CHART_BARS = (("5m", 900), ("1h", 1000), ("1d", 1250))
 
 
 def chart_only(sym):
@@ -1151,6 +1163,21 @@ async function prices(){
 }
 const local=t=>Math.floor(t)-new Date().getTimezoneOffset()*60;
 const bar=(t,o,h,l,c)=>({time:local(t),open:+o,high:+h,low:+l,close:+c});
+const SEC={'5m':300,'15m':900,'30m':1800,'1h':3600,'2h':7200,'4h':14400,'1d':86400,'1w':604800,'1M':2592000};
+// źródło: lista [czas zamknięcia, o, h, l, c, v]; `span` to długość świecy źródłowej
+function regroup(src,iv,span){
+ const groups=new Map();
+ src.forEach(k=>{
+  const start=k[0]-span; let t=Math.floor(start/SEC[iv])*SEC[iv];
+  if(iv==='1w'){const day=Math.floor(start/86400);t=(day-(day+3)%7)*86400}
+  if(iv==='1M'){const d=new Date(start*1000);t=Date.UTC(d.getUTCFullYear(),d.getUTCMonth(),1)/1000}
+  const g=groups.get(t);
+  if(!g) groups.set(t,{t,o:k[1],h:k[2],l:k[3],c:k[4],v:k[5]});
+  else{g.h=Math.max(g.h,k[2]);g.l=Math.min(g.l,k[3]);g.c=k[4];g.v+=k[5]}
+ });
+ return [...groups.values()].sort((a,b)=>a.t-b.t).map(g=>({...bar(g.t,g.o,g.h,g.l,g.c),volume:g.v}));
+}
+const pick=(all,iv)=>{const s=SEC[iv]<900?['5m']:SEC[iv]<3600?['15m','5m']:SEC[iv]<86400?['1h']:['1d'];const f=s.find(x=>(all[x]||[]).length);return f?[all[f],SEC[f]]:null};
 function makeChart(el){
  const chart=LightweightCharts.createChart(el,{autoSize:true,layout:{background:{color:'#241238'},textColor:'#e9d5ff'},
   grid:{vertLines:{color:'#35204d'},horzLines:{color:'#35204d'}},timeScale:{timeVisible:true}});
@@ -1257,14 +1284,10 @@ async function loadCandles(sym,iv){
   return rows.map(k=>({...bar(k[0]/1000,k[1],k[2],k[3],k[4]),volume:+k[5]}));
  }
  const all=await (await fetch('charts.json?t='+Date.now(),{cache:'no-store'})).json();
- const own=all[sym]||{}, want=iv==='1h'?'1h':'5m', daily=!(own[want]||[]).length;
- const sec=daily?86400:{'5m':300,'15m':900,'1h':3600}[iv], src=own[daily?'1d':want]||[];
- noIntraday=daily;
- const groups=new Map();
- src.forEach(k=>{const t=Math.floor((k[0]-1)/sec)*sec, g=groups.get(t);
-  if(!g) groups.set(t,{t,o:k[1],h:k[2],l:k[3],c:k[4],v:k[5]});
-  else{g.h=Math.max(g.h,k[2]);g.l=Math.min(g.l,k[3]);g.c=k[4];g.v+=k[5]}});
- return [...groups.values()].sort((a,b)=>a.t-b.t).map(g=>({...bar(g.t,g.o,g.h,g.l,g.c),volume:g.v}));
+ const own=all[sym]||{};
+ let use=pick(own,iv); noIntraday=!use&&(own['1d']||[]).length>0;
+ if(noIntraday) return regroup(own['1d'],'1d',86400);
+ return use?regroup(use[0],iv,use[1]):[];
 }
 async function draw(){
  if(!window.LightweightCharts){$('chartmsg').textContent='Nie udało się załadować biblioteki wykresów.';return}
@@ -1326,34 +1349,28 @@ function replay(){
  addLines(replayChart.series,[['wejście',t.entry,'#c084fc'],['SL',t.sl,'#f87171'],['TP1',t.tp1,'#4ade80'],['TP3',t.tp3,'#4ade80']]);
  replayChart.chart.timeScale().fitContent();
 }
-let hogChart=null, hogIv='w';
+let hogChart=null, hogIv='1d';
 function hogDraw(){
  const el=$('hchart'); if(!el||!window.LightweightCharts) return;
+ const sel=$('hsel'); sel.value=hogIv; sel.onchange=()=>{hogIv=sel.value;hogDraw()};
  if(hogChart) hogChart.remove();
  const made=makeChart(el); hogChart=made.chart;
- const groups=new Map();
- read('hogbars').forEach(k=>{
-  const d=new Date((k[0]-86400)*1000);
-  if(hogIv==='w') d.setUTCDate(d.getUTCDate()-(d.getUTCDay()+6)%7);
-  if(hogIv==='m') d.setUTCDate(1);
-  const key=d.toISOString().slice(0,10), g=groups.get(key);
-  if(!g) groups.set(key,{time:key,open:k[1],high:k[2],low:k[3],close:k[4],volume:k[5]});
-  else{g.high=Math.max(g.high,k[2]);g.low=Math.min(g.low,k[3]);g.close=k[4];g.volume+=k[5]}
- });
- const c=[...groups.values()];
+ const use=pick(read('hogbars'),hogIv), c=use?regroup(use[0],hogIv,use[1]):[];
+ if(!c.length){$('hinfo').textContent='Brak świec dla tego interwału.';return}
  made.series.setData(c);
- const vol=hogChart.addHistogramSeries({priceScaleId:'vol',priceFormat:{type:'volume'},priceLineVisible:false,lastValueVisible:false});
- hogChart.priceScale('vol').applyOptions({scaleMargins:{top:.82,bottom:0}});
- vol.setData(c.map(x=>({time:x.time,value:x.volume,color:x.close>=x.open?'rgba(74,222,128,.45)':'rgba(248,113,113,.45)'})));
+ made.series.priceScale().applyOptions({scaleMargins:{top:.05,bottom:.28}});
+ const vol=hogChart.addHistogramSeries({priceScaleId:'vol',priceFormat:{type:'volume'},priceLineVisible:false});
+ hogChart.priceScale('vol').applyOptions({scaleMargins:{top:.76,bottom:0}});
+ vol.setData(c.map(x=>({time:x.time,value:x.volume,color:x.close>=x.open?'rgba(74,222,128,.7)':'rgba(248,113,113,.7)'})));
  for(const [n,color] of [[20,'#fbbf24'],[50,'#60a5fa']]){
   const avg=emaList(c.map(x=>x.close),n);
   hogChart.addLineSeries({color,lineWidth:2,priceLineVisible:false,lastValueVisible:false}).setData(c.map((x,i)=>({time:x.time,value:avg[i]})));
  }
- const info=x=>{if(x)$('hinfo').textContent=x.time+' · otw. '+fmt(x.open)+' · maks. '+fmt(x.high)+' · min. '+fmt(x.low)+' · zamk. '+fmt(x.close)+' ('+((x.close/x.open-1)*100).toFixed(1)+'%)'};
+ const byTime=new Map(c.map(x=>[x.time,x]));
+ const info=x=>{if(x)$('hinfo').textContent=new Date(x.time*1000).toISOString().slice(0,SEC[hogIv]<86400?16:10).replace('T',' ')+' · otw. '+fmt(x.open)+' · maks. '+fmt(x.high)+' · min. '+fmt(x.low)+' · zamk. '+fmt(x.close)+' · wolumen '+Math.round(x.volume)};
  info(c[c.length-1]);
- hogChart.subscribeCrosshairMove(m=>{const t=m.time; const key=t&&(typeof t==='string'?t:t.year+'-'+String(t.month).padStart(2,'0')+'-'+String(t.day).padStart(2,'0')); info(groups.get(key)||c[c.length-1])});
- hogChart.timeScale().setVisibleLogicalRange({from:c.length-(hogIv==='m'?60:80),to:c.length+3});
- document.querySelectorAll('#hiv button').forEach(b=>{b.classList.toggle('on',b.dataset.iv===hogIv);b.onclick=()=>{hogIv=b.dataset.iv;hogDraw()}});
+ hogChart.subscribeCrosshairMove(m=>info(byTime.get(m.time)||c[c.length-1]));
+ hogChart.timeScale().setVisibleLogicalRange({from:c.length-Math.min(c.length,70),to:c.length+3});
 }
 function go(name){tab=name;sessionStorage.setItem('tab',name);show();
  if(name==='wykresy')draw(); if(name==='swinie')hogDraw(); if(name==='replay'){fillTrades();replay()}}
@@ -1528,7 +1545,9 @@ def render(s):
 <div class=dim>{(eq / START - 1) * 100:+.2f}% · ostatnia analiza {when(time.time())}</div></div>
 <div class=dim id=live></div><div id=warn class=warn></div><nav>{buttons}</nav>
 <section class=tab data-tab=wykresy><select id=sym>{options}</select>
-<select id=iv><option>1m</option><option selected>5m</option><option>15m</option><option>1h</option></select>
+<select id=iv><option value=1m>1 minuta</option><option value=5m selected>5 minut</option><option value=15m>15 minut</option>
+<option value=30m>30 minut</option><option value=1h>1 godzina</option><option value=2h>2 godziny</option><option value=4h>4 godziny</option>
+<option value=1d>1 dzień</option><option value=1w>1 tydzień</option><option value=1M>1 miesiąc</option></select>
 <p><label><input type=checkbox id=ovS checked> BOS/CHoCH</label><label><input type=checkbox id=ovT checked> linie trendu</label>
 <label><input type=checkbox id=ovP checked> wolumen</label></p>
 <p id=chartmsg class=dim></p><div class=wrap><div id=chart class=chart></div><canvas id=profile></canvas></div>
