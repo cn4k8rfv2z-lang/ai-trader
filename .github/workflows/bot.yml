@@ -19,7 +19,7 @@ jobs:
       url: ${{ steps.pages.outputs.page_url }}
     steps:
       - {uses: actions/checkout@v4, with: {ref: main}}
-      - run: python3 bot.py --once
+      - run: python3 bot.py --once && cp biuro.html public/
         env:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
