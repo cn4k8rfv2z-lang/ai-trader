@@ -78,13 +78,27 @@ def costs(sym):
     return FEE, SLIP
 
 
+def yahoo_chart(sym, interval, spans):
+    """Pierwsza odpowiedź Yahoo, w której są świece."""
+    problem = "brak świec"
+    for span in spans:
+        for host in ("query1", "query2"):
+            try:
+                r = http_json(f"https://{host}.finance.yahoo.com/v8/finance/chart/"
+                              f"{urllib.parse.quote(sym)}?interval={interval}&range={span}",
+                              headers={"User-Agent": "Mozilla/5.0"})["chart"]["result"][0]
+                if r.get("timestamp"):
+                    return r
+            except Exception as e:
+                problem = type(e).__name__
+    raise ValueError(f"Yahoo {interval}: {problem}")
+
+
 def yahoo(sym, tf, count):
     """Forex, złoto i indeksy (nieoficjalne API Yahoo, bywa opóźnione)."""
-    interval, span = {"5m": ("5m", "5d"), "1h": ("60m", "6mo"), "4h": ("60m", "6mo"),
-                      "1d": ("1d", "2y")}[tf]
-    r = http_json("https://query1.finance.yahoo.com/v8/finance/chart/"
-                  f"{urllib.parse.quote(sym)}?interval={interval}&range={span}",
-                  headers={"User-Agent": "Mozilla/5.0"})["chart"]["result"][0]
+    interval, spans = {"5m": ("5m", ("5d", "1mo", "60d")), "1h": ("60m", ("6mo", "1y")),
+                       "4h": ("60m", ("6mo", "1y")), "1d": ("1d", ("2y", "5y"))}[tf]
+    r = yahoo_chart(sym, interval, spans)
     q, step_s, rows = r["indicators"]["quote"][0], TF["1h" if tf == "4h" else tf], []
     for t, o, h, l, c, v in zip(r["timestamp"], q["open"], q["high"], q["low"], q["close"], q["volume"]):
         if None not in (o, h, l, c) and t + step_s <= time.time():
@@ -634,6 +648,87 @@ def backtest(days_ago=0, detail=True):
     return result
 
 
+# ---------- świnie: osobny backtest ----------
+HOG = "HE=F"
+
+
+def hog_backtest():
+    """Ta sama strategia (próg jak na żywo) tylko na lean hogs. Yahoo daje świece 5M najwyżej z 60 dni."""
+    data = {"5m": yahoo(HOG, "5m", 100_000), "1h": yahoo(HOG, "1h", 100_000),
+            "4h": yahoo(HOG, "4h", 100_000), "1d": yahoo(HOG, "1d", 500)}
+    # do testu potrzebna jak najdłuższa historia 5M
+    r = yahoo_chart(HOG, "5m", ("60d", "1mo"))
+    q = r["indicators"]["quote"][0]
+    data["5m"] = [(t + TF["5m"], o, h, l, c, v or 0, (v or 0) / 2) for t, o, h, l, c, v in
+                  zip(r["timestamp"], q["open"], q["high"], q["low"], q["close"], q["volume"])
+                  if None not in (o, h, l, c) and t + TF["5m"] <= time.time()]
+    m5 = data["5m"]
+    times = {tf: [x[0] for x in data[tf]] for tf in ("1d", "4h", "1h")}
+    b, cache = new_book(), {}
+    for i in range(60, len(m5)):
+        candle, t = m5[i], m5[i][0]
+        roll_day(b, t)
+        manage(b, HOG, candle)
+        ends = {tf: bisect.bisect_right(times[tf], t) for tf in times}
+        if min(ends.values()) >= 60:
+            key = tuple(ends.values())
+            if key not in cache:
+                cache[key] = context(*(data[tf][max(0, ends[tf] - 200):ends[tf]] for tf in ("1d", "4h", "1h")), HOG)
+            ctx = cache[key]
+            reversal(b, HOG, ctx, candle[4], t)
+            sig = evaluate(ctx, m5[max(0, i - 99):i + 1], HOG)
+            if sig:
+                open_position(b, HOG, sig, sig["price"], t, MIN_SCORE)
+        track_dd(b)
+    return {"row": stats(b), "n": len(b["closed"]), "pnl": round(sum(x["pnl"] for x in b["closed"]), 2),
+            "days": round((m5[-1][0] - m5[0][0]) / 86400),
+            "trades": [{"wejście": when(x["t_open"]), "kierunek": x["side"], "wynik $": round(x["pnl"], 2),
+                        "R": round(x["r"], 2), "wyjście": x["why"]} for x in b["closed"][-15:][::-1]]}
+
+
+def update_hog(s):
+    """Raz na dobę; błąd nie może zatrzymać robota."""
+    hog = s.setdefault("hog", {})
+    if time.time() - hog.get("t", 0) > 86400:
+        try:
+            hog.update(res=hog_backtest(), t=time.time(), error="")
+        except Exception as e:
+            hog["error"] = f"{type(e).__name__}: {e}"
+    try:
+        hog["daily"] = [x[4] for x in yahoo(HOG, "1d", 120)]
+    except Exception:
+        pass
+
+
+def hog_page(s):
+    b, hog = s["book"], s.get("hog") or {}
+    res, a = hog.get("res"), s["analysis"].get(HOG)
+    ys = hog.get("daily") or []
+    chart = "<p class=dim>Brak danych do wykresu.</p>"
+    if len(ys) > 1:
+        lo, hi = min(ys), max(ys)
+        pts = " ".join(f"{i * 600 / (len(ys) - 1):.1f},{140 - (y - lo) / ((hi - lo) or 1) * 130:.1f}" for i, y in enumerate(ys))
+        chart = (f'<svg viewBox="0 0 600 150"><polyline fill=none stroke="#c084fc" stroke-width=2 points="{pts}"/></svg>'
+                 f"<p class=dim>Cena dzienna, {len(ys)} sesji: od {num(lo)} do {num(hi)}, ostatnio {num(ys[-1])}.</p>")
+    now = (f"<div class=card><b>{a['score']}/100</b> · {e(a['decision_status'])}<br><span class=dim>1D {a['trend_1d']} · "
+           f"4H {a['trend_4h']} · 1H {a['trend_1h']}</span><br>{e(a['reason'])}</div>") if a else "<p class=dim>Brak analizy.</p>"
+    closed = [x for x in b["closed"] if x["sym"] == HOG]
+    live = (f"<p>Zamknięte transakcje: {len(closed)}, razem {sum(x['pnl'] for x in closed):+.2f} $.</p>"
+            if closed else "<p class=dim>Na żywo nie ma jeszcze zamkniętych transakcji na świniach.</p>")
+    if not res:
+        test = f"<p class=dim>Backtest jeszcze się nie policzył. {e(hog.get('error', ''))}</p>"
+    else:
+        if not res["n"]:
+            verdict = "Strategia nie otworzyła ani jednej transakcji, więc nie ma czego oceniać."
+        else:
+            verdict = f"{'Zysk' if res['pnl'] > 0 else 'Strata'} {res['pnl']:+.2f} $ na {res['n']} transakcjach."
+            if res["n"] < 30:
+                verdict += " To za mało, żeby wyciągać wnioski."
+        test = (f"<div class=card><b>{e(verdict)}</b></div><p class=dim>Ostatnie ok. {res['days']} dni, świece 5M, "
+                f"z prowizją i poślizgiem. Bez AI.</p>{table([res['row']])}<h3>Transakcje z testu</h3>{table(res['trades'])}")
+    return f"<h3>Lean hogs</h3>{chart}<h3>Teraz</h3>{now}<h3>Na żywo</h3>{live}<h3>Backtest</h3>{test}"
+
+
 # ---------- AI (może tylko ZAWETOWAĆ, nie omija zasad ryzyka) ----------
 def ai_check(sym, ctx, sig):
     if not API_KEY:
@@ -850,6 +945,20 @@ def replay(s, ready):
 CHARTS = {}                 # świece rynków spoza Binance, dla zakładki Wykresy
 
 
+CHART_BARS = (("5m", 400), ("1h", 260), ("1d", 250))
+
+
+def chart_only(sym):
+    """Świece do samego wykresu: bierze te interwały, które się pobiorą."""
+    out = {}
+    for tf, n in CHART_BARS:
+        try:
+            out[tf] = [list(x[:6]) for x in yahoo(sym, tf, n)]
+        except Exception:
+            pass
+    return out
+
+
 def step(s):
     b, errors, ready = s["book"], [], {}
     b["record"] = True
@@ -861,13 +970,15 @@ def step(s):
         fetched = dict(zip(MARKETS, pool.map(fetch, MARKETS)))
     for sym, data in fetched.items():
         if isinstance(data, Exception):
-            errors.append(f"{sym}: {type(data).__name__}")
+            errors.append(f"{sym}: {data}" if isinstance(data, ValueError) else f"{sym}: {type(data).__name__}")
+            if sym not in SYMBOLS:
+                CHARTS[sym] = chart_only(sym)
         elif min(len(data[tf]) for tf in TF) < 55:
             errors.append(f"{sym}: za mało danych")
         else:
             ready[sym] = data
             if sym not in SYMBOLS:
-                CHARTS[sym] = {tf: [list(x[:6]) for x in data[tf][-n:]] for tf, n in (("5m", 400), ("1h", 260))}
+                CHARTS[sym] = {tf: [list(x[:6]) for x in data[tf][-n:]] for tf, n in CHART_BARS}
     replay(s, ready)
     for sym, data in ready.items():
         m5 = data["5m"]
@@ -1008,7 +1119,7 @@ function makeChart(el){
 }
 const addLines=(series,list)=>list.filter(x=>x[1]!=null).map(([title,price,color])=>series.createPriceLine({title,price,color}));
 const isCrypto=s=>data().symbols.includes(s);
-let candles=[], extra=[], sym0='', tick=null;
+let candles=[], extra=[], sym0='', tick=null, noIntraday=false;
 const precision=p=>p>=100?2:p>=1?4:5;
 function setPrecision(series,p){const n=precision(p);series.applyOptions({priceFormat:{type:'price',precision:n,minMove:Math.pow(10,-n)}})}
 function emaList(v,n){const k=2/(n+1);let e=v[0];return v.map(x=>e=x*k+e*(1-k))}
@@ -1106,7 +1217,9 @@ async function loadCandles(sym,iv){
   return rows.map(k=>({...bar(k[0]/1000,k[1],k[2],k[3],k[4]),volume:+k[5]}));
  }
  const all=await (await fetch('charts.json?t='+Date.now(),{cache:'no-store'})).json();
- const sec={'5m':300,'15m':900,'1h':3600}[iv], src=(all[sym]||{})[iv==='1h'?'1h':'5m']||[];
+ const own=all[sym]||{}, want=iv==='1h'?'1h':'5m', daily=!(own[want]||[]).length;
+ const sec=daily?86400:{'5m':300,'15m':900,'1h':3600}[iv], src=own[daily?'1d':want]||[];
+ noIntraday=daily;
  const groups=new Map();
  src.forEach(k=>{const t=Math.floor((k[0]-1)/sec)*sec, g=groups.get(t);
   if(!g) groups.set(t,{t,o:k[1],h:k[2],l:k[3],c:k[4],v:k[5]});
@@ -1134,7 +1247,7 @@ async function draw(){
   const p=data().open[sym];
   lines=p?addLines(live.series,[['wejście',p.entry,'#c084fc'],['SL',p.stop,'#f87171'],['TP1',p.tp1,'#4ade80'],['TP2',p.tp2,'#4ade80'],['TP3',p.tp3,'#4ade80']]):[];
   overlays();
-  $('chartmsg').textContent=crypto?'':'Dane z ostatniego uruchomienia robota (bez ruchu na żywo).';
+  $('chartmsg').textContent=crypto?'':(noIntraday?'Brak świec śróddziennych, pokazuję dzienne. ':'')+'Dane z ostatniego uruchomienia robota (bez ruchu na żywo).';
   if(!tick) tick=setInterval(drawProfile,300);
   if(!crypto) return;
   socket=new WebSocket(`wss://data-stream.binance.vision/ws/${sym.toLowerCase()}@kline_${iv}`);
@@ -1334,7 +1447,7 @@ def render(s):
                  "views": {a["symbol"]: {"h4": a.get("trend_4h"), "score": a.get("score"), "side": a.get("kierunek"),
                                          "reason": a.get("reason")} for a in analysis}})
     buttons = "".join(f"<button data-go={k}>{v}</button>" for k, v in (
-        ("pulpit", "Pulpit"), ("skaner", "Skaner"), ("wykresy", "Wykresy"), ("replay", "Replay"),
+        ("pulpit", "Pulpit"), ("swinie", "Świnie"), ("skaner", "Skaner"), ("wykresy", "Wykresy"), ("replay", "Replay"),
         ("dziennik", "Dziennik"), ("wyniki", "Wyniki"), ("ryzyko", "Ryzyko"), ("backtest", "Backtest"),
         ("kalendarz", "Kalendarz")))
     options = "".join(f'<optgroup label="{g}">' + "".join(f'<option value="{e(x)}">{e(name(x))}</option>' for x in group_) + "</optgroup>"
@@ -1359,6 +1472,7 @@ słupki po prawej to wolumen według ceny (forex i indeksy go nie mają). Poziom
 <section class=tab data-tab=pulpit>{banner}<p class=warn>{e(s['error'])}</p>
 <svg viewBox="0 0 600 150"><polyline fill=none stroke="#c084fc" stroke-width=2 points="{line}"/></svg>
 <h3>Otwarte pozycje</h3>{table(opened)}<h3>Analiza rynków</h3>{cards}</section>
+<section class=tab data-tab=swinie>{hog_page(s)}</section>
 <section class=tab data-tab=skaner><h3>Skaner rynków</h3><div class=scroll><table>
 <tr><th>rynek<th>cena<th>kierunek<th>ocena<th>stan<th>powód{scanner}</table></div></section>
 <section class=tab data-tab=dziennik><h3>Pozycje</h3>{journal}
@@ -1400,6 +1514,7 @@ def main():
     except Exception as e:
         s["error"] = f"{type(e).__name__}: {e}"
         print(s["error"])
+    update_hog(s)
     messages = s["book"].pop("events", [])
     if s["error"] and s["error"] != s.get("last_error"):
         messages.append("Błąd robota: " + s["error"])
