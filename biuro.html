@@ -9,13 +9,11 @@
 *{box-sizing:border-box}
 body{margin:0;background:var(--bg);color:var(--text);font:15px system-ui,sans-serif}
 button{font:inherit;color:inherit;cursor:pointer}
-#ticker{overflow:hidden;white-space:nowrap;background:#000;border-bottom:1px solid var(--line);padding:9px 0}
-#track{display:inline-flex;animation:run 60s linear infinite}
-#ticker:active #track{animation-play-state:paused}
+#ticker{overflow-x:auto;scrollbar-width:none;white-space:nowrap;background:#000;border-bottom:1px solid var(--line);padding:9px 0}
+#track{display:inline-flex}
+#ticker::-webkit-scrollbar{display:none}
 #track>div{display:flex;gap:28px;padding-right:28px}
 #track a{color:var(--text);text-decoration:none}
-@keyframes run{to{transform:translateX(-50%)}}
-@media (prefers-reduced-motion:reduce){#track{animation:none}#ticker{overflow-x:auto}}
 main{max-width:1100px;margin:auto;padding:10px}
 #team{display:grid;grid-template-columns:repeat(8,minmax(0,1fr));gap:3px;margin-bottom:10px}
 #team button{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:6px 0 4px;display:flex;flex-direction:column;align-items:center;min-width:0}
@@ -61,7 +59,7 @@ main{max-width:1100px;margin:auto;padding:10px}
 <div id="saldo">…</div>
 <div class="dim" id="change"></div>
 </div>
-<iframe id="market" title="Wykres instrumentu" src="index.html"></iframe>
+<iframe id="market" title="Wykres instrumentu"></iframe>
 </main>
 <div id="win">
 <div id="bar"><button id="back" type="button">← Biuro</button><b id="name"></b></div>
@@ -94,19 +92,26 @@ const el=(tag,text)=>{const n=document.createElement(tag);if(text!=null)n.textCo
 });
 
 // ---------- zakładki bota ----------
-const THEME='nav{display:none}body{background:#0a0e12;color:#e8f0ee}.card,button,select,svg{background:#121920;border-color:#233039;color:#e8f0ee}'+
- '.big,.tiles b,h3,a,summary{color:#2fd08a}.dim{color:#8fa3a0}td,th{border-color:#233039}.bar,button.on{background:#1d8f60}polyline{stroke:#2fd08a}';
+const THEME='nav,#top,#live{display:none}body{background:#0a0e12;color:#e8f0ee}.tiles b,h3,a,summary{color:#2fd08a}polyline{stroke:#2fd08a}';
+const COLORS={'#160b24':'#0a0e12','#241238':'#121920','#48216b':'#233039','#35204d':'#1a242c','#b9a5d0':'#8fa3a0','#f3e8ff':'#e8f0ee',
+ '#e9d5ff':'#e8f0ee','#d8b4fe':'#2fd08a','#c084fc':'#2fd08a','#7c3aed':'#1d8f60','192,132,252':'255,107,107'};
+async function botPage(css,script){
+  const r=await fetch('index.html?t='+Date.now(),{cache:'no-store'});if(!r.ok)throw 0;
+  let h=await r.text();
+  for(const [a,b] of Object.entries(COLORS))h=h.replaceAll(a,b);
+  h=h.replace('location.pathname',"'index.html'").replace(/<\/html>\s*$/,'');
+  return h+'<style>'+THEME+css+'</style><script>'+script+'<\/script></html>';
+}
 let closing;
 function openTab(tab,name,from){
   clearTimeout(closing);const r=from.getBoundingClientRect();$('win').style.transformOrigin=`${r.left+r.width/2}px ${r.top+r.height/2}px`;
   $('name').textContent=name;$('win').classList.add('open');document.body.style.overflow='hidden';
   const f=$('frame');f.style.opacity=0;
-  f.onload=()=>{const w=f.contentWindow;
-    if(w.go){const st=w.document.createElement('style');st.textContent=THEME;w.document.head.appendChild(st);w.go(tab)}
-    f.style.opacity=1};
-  f.src='index.html?t='+Date.now();
+  f.onload=()=>f.style.opacity=1;
+  botPage('',`go('${tab}')`).then(h=>{if($('win').classList.contains('open')&&$('name').textContent===name)f.srcdoc=h})
+    .catch(()=>f.srcdoc='<p style="color:#e8f0ee;font-family:system-ui">Nie udało się pobrać danych.</p>');
 }
-$('back').onclick=()=>{$('win').classList.remove('open');document.body.style.overflow='';closing=setTimeout(()=>$('frame').src='about:blank',400)};
+$('back').onclick=()=>{$('win').classList.remove('open');document.body.style.overflow='';closing=setTimeout(()=>$('frame').srcdoc='',400)};
 
 // ---------- dane ----------
 const COINS=[['BTC','#f7931a'],['ETH','#8c9eff'],['SOL','#14f195'],['BNB','#f3ba2f'],['XRP','#d0d7de'],['ADA','#3b82f6'],['DOGE','#c2a633'],
@@ -145,15 +150,11 @@ function extras(){
   setInterval(paintX,2000);
 }
 $('market').onload=()=>{
-  const f=$('market'),w=f.contentWindow,d=f.contentDocument;
-  if(!w.go)return;
-  const st=d.createElement('style');
-  st.textContent=THEME+'#top,#live,#warn,#pages{display:none}body{padding:0}.chart{height:440px}';
-  d.head.appendChild(st);
-  w.go('wykresy');
-  const sc=d.createElement('script');sc.textContent='('+extras+')()';d.body.appendChild(sc);
-  new ResizeObserver(()=>f.style.height=d.body.offsetHeight+24+'px').observe(d.body);
+  const f=$('market'),d=f.contentDocument;
+  if(d.body&&d.body.children.length)new ResizeObserver(()=>f.style.height=d.body.offsetHeight+24+'px').observe(d.body);
 };
+botPage('#warn,#pages{display:none}body{padding:0}.chart{height:440px}',"go('wykresy');("+extras+")()")
+  .then(h=>$('market').srcdoc=h).catch(()=>$('market').srcdoc='<p style="color:#e8f0ee;font-family:system-ui">Nie udało się pobrać wykresu.</p>');
 
 // ---------- pasek ----------
 const money=v=>'$'+(v>=100?v.toFixed(2):v.toPrecision(4));
@@ -164,7 +165,6 @@ function buildTicker(){
   events.forEach(t=>{const s=el('span','📅 '+t);s.style.color='#ffd84a';group.append(s)});
   news.forEach(n=>{const a=el('a','📰 '+n.title);a.href=n.url;a.target='_blank';a.rel='noopener';group.append(a)});
   $('track').replaceChildren(group,group.cloneNode(true));
-  $('track').style.animationDuration=Math.max(40,group.scrollWidth/60)+'s';
   paint();
 }
 function paint(){
@@ -202,6 +202,13 @@ async function portfolio(){
     buildTicker();
   }catch(e){$('saldo').textContent='brak danych'}
 }
+let pos=0,hold=0;
+for(const ev of ['pointerdown','touchstart','touchmove','wheel'])$('ticker').addEventListener(ev,()=>hold=Date.now()+2500,{passive:true});
+if(!matchMedia('(prefers-reduced-motion: reduce)').matches)setInterval(()=>{
+  const t=$('ticker'),half=$('track').scrollWidth/2;
+  if(Date.now()<hold){pos=t.scrollLeft;return}
+  pos+=1.5;if(half&&pos>=half)pos-=half;t.scrollLeft=pos;
+},25);
 buildTicker();portfolio();ticker();world();
 setInterval(ticker,5000);setInterval(portfolio,60000);setInterval(world,600000);
 </script>
