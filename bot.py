@@ -652,81 +652,121 @@ def backtest(days_ago=0, detail=True):
 HOG = "HE=F"
 
 
-def hog_backtest():
-    """Ta sama strategia (próg jak na żywo) tylko na lean hogs. Yahoo daje świece 5M najwyżej z 60 dni."""
-    data = {"5m": yahoo(HOG, "5m", 100_000), "1h": yahoo(HOG, "1h", 100_000),
-            "4h": yahoo(HOG, "4h", 100_000), "1d": yahoo(HOG, "1d", 500)}
-    # do testu potrzebna jak najdłuższa historia 5M
-    r = yahoo_chart(HOG, "5m", ("60d", "1mo"))
+HOG_BARS = []               # dzienne świece z 5 lat, tylko do wykresu
+
+
+def hog_rows(interval, spans, sec):
+    r = yahoo_chart(HOG, interval, spans)
     q = r["indicators"]["quote"][0]
-    data["5m"] = [(t + TF["5m"], o, h, l, c, v or 0, (v or 0) / 2) for t, o, h, l, c, v in
-                  zip(r["timestamp"], q["open"], q["high"], q["low"], q["close"], q["volume"])
-                  if None not in (o, h, l, c) and t + TF["5m"] <= time.time()]
-    m5 = data["5m"]
+    return [(t + sec, o, h, l, c, v or 0, (v or 0) / 2) for t, o, h, l, c, v in
+            zip(r["timestamp"], q["open"], q["high"], q["low"], q["close"], q["volume"])
+            if None not in (o, h, l, c) and t + sec <= time.time()]
+
+
+def hog_run(data, entry, start):
+    """Strategia z progiem jak na żywo, wejścia na świecach `entry`, od chwili `start`."""
+    bars = data[entry]
     times = {tf: [x[0] for x in data[tf]] for tf in ("1d", "4h", "1h")}
-    b, cache = new_book(), {}
-    for i in range(60, len(m5)):
-        candle, t = m5[i], m5[i][0]
+    b, cache, why, best, first = new_book(), {}, {}, 0, None
+    for i in range(60, len(bars)):
+        candle, t = bars[i], bars[i][0]
+        if t < start:
+            continue
+        ends = {tf: bisect.bisect_right(times[tf], t) for tf in times}
+        if min(ends.values()) < 60:
+            continue
+        first = first or t
         roll_day(b, t)
         manage(b, HOG, candle)
-        ends = {tf: bisect.bisect_right(times[tf], t) for tf in times}
-        if min(ends.values()) >= 60:
-            key = tuple(ends.values())
-            if key not in cache:
-                cache[key] = context(*(data[tf][max(0, ends[tf] - 200):ends[tf]] for tf in ("1d", "4h", "1h")), HOG)
-            ctx = cache[key]
-            reversal(b, HOG, ctx, candle[4], t)
-            sig = evaluate(ctx, m5[max(0, i - 99):i + 1], HOG)
-            if sig:
-                open_position(b, HOG, sig, sig["price"], t, MIN_SCORE)
+        key = tuple(ends.values())
+        if key not in cache:
+            cache[key] = context(*(data[tf][max(0, ends[tf] - 200):ends[tf]] for tf in ("1d", "4h", "1h")), HOG)
+        ctx = cache[key]
+        reversal(b, HOG, ctx, candle[4], t)
+        sig = evaluate(ctx, bars[max(0, i - 99):i + 1], HOG)
+        if sig:
+            best = max(best, sig["score"])
+            for reason in sig["veto"] or (["za mało punktów"] if sig["score"] < MIN_SCORE else []):
+                why[reason] = why.get(reason, 0) + 1
+            open_position(b, HOG, sig, sig["price"], t, MIN_SCORE)
         track_dd(b)
-    return {"row": stats(b), "n": len(b["closed"]), "pnl": round(sum(x["pnl"] for x in b["closed"]), 2),
-            "days": round((m5[-1][0] - m5[0][0]) / 86400),
+    closed = b["closed"]
+    months = {}
+    for x in closed:
+        months.setdefault(time.strftime("%Y-%m", time.gmtime(x["t_open"])), []).append(x["pnl"])
+    return {"row": stats(b), "n": len(closed), "pnl": round(sum(x["pnl"] for x in closed), 2),
+            "days": round((bars[-1][0] - first) / 86400) if first else 0, "best": best,
+            "why": [{"powód odrzucenia": k, "ile razy": v} for k, v in sorted(why.items(), key=lambda x: -x[1])[:5]],
+            "months": [{"miesiąc": m, "transakcje": len(v), "wynik $": round(sum(v), 2)} for m, v in sorted(months.items())],
             "trades": [{"wejście": when(x["t_open"]), "kierunek": x["side"], "wynik $": round(x["pnl"], 2),
-                        "R": round(x["r"], 2), "wyjście": x["why"]} for x in b["closed"][-15:][::-1]]}
+                        "R": round(x["r"], 2), "wyjście": x["why"]} for x in closed[-15:][::-1]]}
+
+
+def hog_backtest():
+    """Dwa testy: 5M jak na żywo (Yahoo daje najwyżej 60 dni) i rok z wejściami na świecach 1H."""
+    h1 = hog_rows("60m", ("2y", "1y"), 3600)
+    groups = {}
+    for x in h1:
+        groups.setdefault(int((x[0] - 1) // 14400), []).append(x)
+    h4 = [(g[-1][0], g[0][1], max(x[2] for x in g), min(x[3] for x in g), g[-1][4],
+           sum(x[5] for x in g), sum(x[6] for x in g)) for _, g in sorted(groups.items())]
+    data = {"1h": h1, "4h": h4, "1d": hog_rows("1d", ("5y", "2y"), 86400),
+            "5m": hog_rows("5m", ("60d", "1mo"), 300)}
+    return {"short": hog_run(data, "5m", 0), "year": hog_run(data, "1h", time.time() - 365 * 86400)}
 
 
 def update_hog(s):
-    """Raz na dobę; błąd nie może zatrzymać robota."""
+    """Backtest raz na dobę; błąd nie może zatrzymać robota."""
     hog = s.setdefault("hog", {})
-    if time.time() - hog.get("t", 0) > 86400:
+    hog.pop("daily", None)
+    if "year" not in (hog.get("res") or {}) or time.time() - hog.get("t", 0) > 86400:
         try:
             hog.update(res=hog_backtest(), t=time.time(), error="")
         except Exception as e:
             hog["error"] = f"{type(e).__name__}: {e}"
     try:
-        hog["daily"] = [x[4] for x in yahoo(HOG, "1d", 120)]
+        HOG_BARS[:] = [list(x[:6]) for x in hog_rows("1d", ("5y", "2y"), 86400)]
     except Exception:
         pass
 
 
+def hog_result(res, title, note):
+    if not res["n"]:
+        verdict = "Strategia nie otworzyła ani jednej transakcji, więc nie ma czego oceniać."
+    else:
+        verdict = f"{'Zysk' if res['pnl'] > 0 else 'Strata'} {res['pnl']:+.2f} $ na {res['n']} transakcjach."
+        if res["n"] < 30:
+            verdict += " To za mało, żeby wyciągać wnioski."
+    out = (f"<h3>{title}</h3><div class=card><b>{e(verdict)}</b></div><p class=dim>Zbadane ok. {res['days']} dni. {note} "
+           f"Najwyższa ocena setupu: {res['best']}/100 (próg {MIN_SCORE}).</p>")
+    if res["n"]:
+        out += f"{table([res['row']])}<h3>Po miesiącach</h3>{table(res['months'])}<h3>Ostatnie transakcje</h3>{table(res['trades'])}"
+    if res["why"]:
+        out += f"<h3>Co najczęściej blokowało wejście</h3>{table(res['why'])}"
+    return out
+
+
 def hog_page(s):
     b, hog = s["book"], s.get("hog") or {}
-    res, a = hog.get("res"), s["analysis"].get(HOG)
-    ys = hog.get("daily") or []
-    chart = "<p class=dim>Brak danych do wykresu.</p>"
-    if len(ys) > 1:
-        lo, hi = min(ys), max(ys)
-        pts = " ".join(f"{i * 600 / (len(ys) - 1):.1f},{140 - (y - lo) / ((hi - lo) or 1) * 130:.1f}" for i, y in enumerate(ys))
-        chart = (f'<svg viewBox="0 0 600 150"><polyline fill=none stroke="#c084fc" stroke-width=2 points="{pts}"/></svg>'
-                 f"<p class=dim>Cena dzienna, {len(ys)} sesji: od {num(lo)} do {num(hi)}, ostatnio {num(ys[-1])}.</p>")
+    res, a = hog.get("res") or {}, s["analysis"].get(HOG)
+    chart = ("<div id=hiv><button data-iv=d>1 dzień</button> <button data-iv=w class=on>1 tydz.</button> "
+             "<button data-iv=m>1 mies.</button></div><p id=hinfo class=dim></p><div id=hchart class=chart></div>"
+             "<p class=dim>Żółta linia: średnia z 20 świec, niebieska: z 50. Słupki na dole to wolumen. "
+             "Dotknij świecy, żeby zobaczyć jej ceny.</p>"
+             f"<script type=\"application/json\" id=hogbars>{json.dumps(HOG_BARS)}</script>") if HOG_BARS else \
+        "<p class=dim>Brak danych do wykresu.</p>"
     now = (f"<div class=card><b>{a['score']}/100</b> · {e(a['decision_status'])}<br><span class=dim>1D {a['trend_1d']} · "
            f"4H {a['trend_4h']} · 1H {a['trend_1h']}</span><br>{e(a['reason'])}</div>") if a else "<p class=dim>Brak analizy.</p>"
     closed = [x for x in b["closed"] if x["sym"] == HOG]
     live = (f"<p>Zamknięte transakcje: {len(closed)}, razem {sum(x['pnl'] for x in closed):+.2f} $.</p>"
             if closed else "<p class=dim>Na żywo nie ma jeszcze zamkniętych transakcji na świniach.</p>")
-    if not res:
-        test = f"<p class=dim>Backtest jeszcze się nie policzył. {e(hog.get('error', ''))}</p>"
+    if "year" in res:
+        test = (hog_result(res["year"], "Backtest: ostatni rok", "Wejścia na świecach 1H (to nie to samo co na żywo, "
+                           "bo Yahoo nie daje roku świec 5M). Z prowizją i poślizgiem, bez AI.")
+                + hog_result(res["short"], "Backtest: 5M jak na żywo", "Z prowizją i poślizgiem, bez AI."))
     else:
-        if not res["n"]:
-            verdict = "Strategia nie otworzyła ani jednej transakcji, więc nie ma czego oceniać."
-        else:
-            verdict = f"{'Zysk' if res['pnl'] > 0 else 'Strata'} {res['pnl']:+.2f} $ na {res['n']} transakcjach."
-            if res["n"] < 30:
-                verdict += " To za mało, żeby wyciągać wnioski."
-        test = (f"<div class=card><b>{e(verdict)}</b></div><p class=dim>Ostatnie ok. {res['days']} dni, świece 5M, "
-                f"z prowizją i poślizgiem. Bez AI.</p>{table([res['row']])}<h3>Transakcje z testu</h3>{table(res['trades'])}")
-    return f"<h3>Lean hogs</h3>{chart}<h3>Teraz</h3>{now}<h3>Na żywo</h3>{live}<h3>Backtest</h3>{test}"
+        test = f"<h3>Backtest</h3><p class=dim>Jeszcze się nie policzył. {e(hog.get('error', ''))}</p>"
+    return f"<h3>Lean hogs</h3>{chart}<h3>Teraz</h3>{now}<h3>Na żywo</h3>{live}{test}"
 
 
 # ---------- AI (może tylko ZAWETOWAĆ, nie omija zasad ryzyka) ----------
@@ -1286,8 +1326,37 @@ function replay(){
  addLines(replayChart.series,[['wejście',t.entry,'#c084fc'],['SL',t.sl,'#f87171'],['TP1',t.tp1,'#4ade80'],['TP3',t.tp3,'#4ade80']]);
  replayChart.chart.timeScale().fitContent();
 }
+let hogChart=null, hogIv='w';
+function hogDraw(){
+ const el=$('hchart'); if(!el||!window.LightweightCharts) return;
+ if(hogChart) hogChart.remove();
+ const made=makeChart(el); hogChart=made.chart;
+ const groups=new Map();
+ read('hogbars').forEach(k=>{
+  const d=new Date((k[0]-86400)*1000);
+  if(hogIv==='w') d.setUTCDate(d.getUTCDate()-(d.getUTCDay()+6)%7);
+  if(hogIv==='m') d.setUTCDate(1);
+  const key=d.toISOString().slice(0,10), g=groups.get(key);
+  if(!g) groups.set(key,{time:key,open:k[1],high:k[2],low:k[3],close:k[4],volume:k[5]});
+  else{g.high=Math.max(g.high,k[2]);g.low=Math.min(g.low,k[3]);g.close=k[4];g.volume+=k[5]}
+ });
+ const c=[...groups.values()];
+ made.series.setData(c);
+ const vol=hogChart.addHistogramSeries({priceScaleId:'vol',priceFormat:{type:'volume'},priceLineVisible:false,lastValueVisible:false});
+ hogChart.priceScale('vol').applyOptions({scaleMargins:{top:.82,bottom:0}});
+ vol.setData(c.map(x=>({time:x.time,value:x.volume,color:x.close>=x.open?'rgba(74,222,128,.45)':'rgba(248,113,113,.45)'})));
+ for(const [n,color] of [[20,'#fbbf24'],[50,'#60a5fa']]){
+  const avg=emaList(c.map(x=>x.close),n);
+  hogChart.addLineSeries({color,lineWidth:2,priceLineVisible:false,lastValueVisible:false}).setData(c.map((x,i)=>({time:x.time,value:avg[i]})));
+ }
+ const info=x=>{if(x)$('hinfo').textContent=x.time+' · otw. '+fmt(x.open)+' · maks. '+fmt(x.high)+' · min. '+fmt(x.low)+' · zamk. '+fmt(x.close)+' ('+((x.close/x.open-1)*100).toFixed(1)+'%)'};
+ info(c[c.length-1]);
+ hogChart.subscribeCrosshairMove(m=>{const t=m.time; const key=t&&(typeof t==='string'?t:t.year+'-'+String(t.month).padStart(2,'0')+'-'+String(t.day).padStart(2,'0')); info(groups.get(key)||c[c.length-1])});
+ hogChart.timeScale().setVisibleLogicalRange({from:c.length-(hogIv==='m'?60:80),to:c.length+3});
+ document.querySelectorAll('#hiv button').forEach(b=>{b.classList.toggle('on',b.dataset.iv===hogIv);b.onclick=()=>{hogIv=b.dataset.iv;hogDraw()}});
+}
 function go(name){tab=name;sessionStorage.setItem('tab',name);show();
- if(name==='wykresy')draw(); if(name==='replay'){fillTrades();replay()}}
+ if(name==='wykresy')draw(); if(name==='swinie')hogDraw(); if(name==='replay'){fillTrades();replay()}}
 async function reload(){
  try{
   const t=await (await fetch(location.pathname+'?t='+Date.now(),{cache:'no-store'})).text();
@@ -1296,7 +1365,7 @@ async function reload(){
   const opened=[...document.querySelectorAll('details[open]')].map(d=>d.id);
   for(const id of ['top','pages']) $(id).replaceWith(doc.getElementById(id));
   opened.forEach(id=>{if($(id))$(id).open=true});
-  fillTrades(); show();
+  fillTrades(); show(); if(tab==='swinie')hogDraw();
   if(tab==='wykresy'){ if(!isCrypto($('sym').value)) draw(); else overlays() }
  }catch(e){}
 }
