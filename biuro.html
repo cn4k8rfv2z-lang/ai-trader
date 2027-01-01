@@ -13,6 +13,10 @@ body{margin:0}
 </head>
 <body>
 <div id="app"></div>
+<div id="win" style="display:none;position:fixed;inset:0;z-index:20;background:#160b24;flex-direction:column">
+<div style="display:flex;gap:12px;align-items:center;padding:10px;background:#22255a;color:#eef0ff;font-family:system-ui">
+<button id="back" type="button" style="font:inherit;font-size:16px;padding:10px 16px;background:#ffe58a;color:#14163a;border:0">← Biuro</button><b id="name"></b></div>
+<iframe id="frame" title="Zakładka bota" style="flex:1;width:100%;border:0"></iframe></div>
 <template id="t">
 
 <div style="min-height: 100vh; background: #14163a; color: #eef0ff; font-family: Inter, sans-serif; padding: 24px; box-sizing: border-box">
@@ -20,27 +24,14 @@ body{margin:0}
 
 <header style="display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 12px">
 <h1 style="margin: 0; font-family: 'Pixelify Sans', monospace; font-size: 36px; color: #ffe58a">Czosnek Capital</h1>
-<div style="border: 3px solid #5c63c9; padding: 8px 14px; font-size: 14px">Tryb: wirtualne pieniądze · dane przykładowe</div>
+<div style="border: 3px solid #5c63c9; padding: 8px 14px; font-size: 14px">Dotknij czosnka</div>
 </header>
 
-<section style="display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 12px">
-<div style="background: #22255a; border: 3px solid #5c63c9; padding: 14px"><div style="font-size: 13px; color: #b9bdf0">Portfel AI</div><div style="font-family: 'Pixelify Sans', monospace; font-size: 30px">$10 000</div></div>
-<div style="background: #22255a; border: 3px solid #5c63c9; padding: 14px"><div style="font-size: 13px; color: #b9bdf0">Wynik dzisiaj</div><div style="font-family: 'Pixelify Sans', monospace; font-size: 30px; color: #7df0b0">+0,00%</div></div>
-<div style="background: #22255a; border: 3px solid #5c63c9; padding: 14px"><div style="font-size: 13px; color: #b9bdf0">Otwarte pozycje</div><div style="font-family: 'Pixelify Sans', monospace; font-size: 30px">0</div></div>
-</section>
-
-<section style="background: #0d0f2b; border: 4px solid #7d84e8; padding: 12px">
-<svg viewBox="0 0 600 130" preserveAspectRatio="none" role="img" aria-label="Przykładowy wykres świecowy" style="display: block; width: 100%; height: 150px">
-<sc-for list="{{ candles }}" as="c" hint-placeholder-count="30">
-<rect x="{{ c.wx }}" y="{{ c.wy }}" width="2" height="{{ c.wh }}" fill="{{ c.color }}"></rect>
-<rect x="{{ c.x }}" y="{{ c.y }}" width="12" height="{{ c.h }}" fill="{{ c.color }}"></rect>
-</sc-for>
-</svg>
-</section>
+<section id="real" aria-live="polite" style="background: #160b24; border: 4px solid #7d84e8; padding: 14px">Ładuję portfel…</section>
 
 <section aria-label="Biuro" style="background-color: #2b2f73; background-image: linear-gradient(#373c8a 2px, transparent 2px), linear-gradient(90deg, #373c8a 2px, transparent 2px); background-size: 32px 32px; border: 4px solid #7d84e8; padding: 24px; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 28px 12px">
 <sc-for list="{{ desks }}" as="d" hint-placeholder-count="6">
-<button type="button" onClick="{{ d.pick }}" aria-pressed="{{ d.on }}" aria-label="{{ d.name }}" style="background: transparent; border: 3px dashed {{ d.ring }}; padding: 6px; display: flex; flex-direction: column; align-items: center; color: #eef0ff; cursor: pointer; font-family: inherit">
+<button type="button" onClick="{{ d.pick }}" aria-pressed="{{ d.on }}" aria-label="{{ d.name }}" style="background: {{ d.bg }}; border: 3px dashed {{ d.ring }}; padding: 6px; display: flex; flex-direction: column; align-items: center; color: #eef0ff; cursor: pointer; font-family: inherit">
 <svg viewBox="0 0 100 84" width="100%" shape-rendering="crispEdges" aria-hidden="true" style="max-width: 300px">
 <path d="M4 24h20v-8h52v8h20v28H80v-10H20v10H4z" fill="#4b5098" stroke="#0d0f2b" stroke-width="1.5"></path>
 <path d="M7 11l19-5v19L7 30zM29 4h42v19H29zM74 6l19 5v19l-19-5z" fill="#0d0f2b" stroke="#a7adf5" stroke-width="1.5"></path>
@@ -70,11 +61,6 @@ body{margin:0}
 <svg viewBox="0 0 32 48" width="64" height="96" shape-rendering="crispEdges" aria-hidden="true"><path d="M14 4h4v8h6V8h4v10h-6v6h4v8H6v-8h4v-6H4V8h4v4h6z" fill="#49b884" stroke="#14503a"></path><path d="M8 32h16l-3 14H11z" fill="#e6e8ff"></path></svg>
 </div>
 </section>
-
-<section aria-live="polite" style="background: #fff6e6; color: #2a1b3a; border: 4px solid #d9bfe6; padding: 18px">
-<div style="font-family: 'Pixelify Sans', monospace; font-size: 22px">{{ current.name }}</div>
-<div style="font-size: 16px; margin-top: 4px">{{ current.job }}</div>
-</section>
 </div>
 </div>
 </template>
@@ -85,17 +71,21 @@ class Component extends DCLogic {
   state = { picked: 0 };
   renderVals() {
     const list = [
-      ['Skaner', '#6fd8ff', 'Przegląda rynki i szuka setupów.'],
-      ['Łowca wejść', '#ffd84a', 'Wchodzi tylko przy wyniku 80 lub wyższym.'],
-      ['Strażnik ryzyka', '#ff8a8a', 'Pilnuje limitów, pauzy po serii strat i kill switcha.'],
-      ['Kronikarz', '#f4f6ff', 'Zapisuje każdą transakcję w dzienniku.'],
-      ['Makro', '#c7a6ff', 'Śledzi kalendarz makro i zmienność.'],
-      ['Analityk', '#ff9fd6', 'Liczy statystyki, backtesty i Monte Carlo.']
+      ['Pulpit', '#6fd8ff', 'pulpit'],
+      ['Skaner', '#ffd84a', 'skaner'],
+      ['Wykresy', '#ff8a8a', 'wykresy'],
+      ['Replay', '#f4f6ff', 'replay'],
+      ['Dziennik', '#c7a6ff', 'dziennik'],
+      ['Wyniki', '#ff9fd6', 'wyniki'],
+      ['Ryzyko', '#ffa45c', 'ryzyko'],
+      ['Backtest', '#7df0b0', 'backtest'],
+      ['Kalendarz', '#9aa8ff', 'kalendarz']
     ];
     const desks = list.map((d, i) => ({
       name: d[0], color: d[1], job: d[2], delay: (i * 0.3) + 's',
       on: this.state.picked === i,
       ring: this.state.picked === i ? '#ffe58a' : 'transparent',
+      bg: this.state.picked === i ? '#5a5fb8' : 'transparent',
       pick: () => this.setState({ picked: i })
     }));
     let price = 80;
@@ -117,11 +107,31 @@ function draw(){
   const get=(o,p)=>p.split('.').reduce((a,k)=>a[k],o);
   const fill=(h,o)=>h.replace(/\{\{\s*([\w.]+)\s*\}\}/g,(m,p)=>get(o,p));
   let html=tpl.replace(/<sc-for list="\{\{ (\w+) \}\}" as="(\w+)"[^>]*>([\s\S]*?)<\/sc-for>/g,(m,list,as,inner)=>
-    v[list].map((item,i)=>fill(inner.replace('onClick="{{ d.pick }}"','data-i="'+i+'"'),{[as]:item})).join(''));
+    v[list].map((item,i)=>fill(inner.replace(/onclick="\{\{ d\.pick \}\}"/i,'data-i="'+i+'"'),{[as]:item})).join(''));
   root.innerHTML=fill(html,v);
-  root.querySelectorAll('[data-i]').forEach(b=>b.onclick=()=>v.desks[b.dataset.i].pick());
+  root.querySelectorAll('[data-i]').forEach(b=>b.onclick=()=>openTab(v.desks[b.dataset.i]));
 }
 draw();
+const $=id=>document.getElementById(id);
+function openTab(d){
+  $('name').textContent=d.name; $('win').style.display='flex'; document.body.style.overflow='hidden';
+  const f=$('frame'); f.style.visibility='hidden';
+  f.onload=()=>{const w=f.contentWindow;
+    if(w.go){const st=w.document.createElement('style');st.textContent='nav{display:none}';w.document.head.appendChild(st);w.go(d.job)}
+    f.style.visibility='visible'};
+  f.src='index.html?t='+Date.now();
+}
+$('back').onclick=()=>{$('win').style.display='none';document.body.style.overflow='';$('frame').src='about:blank'};
+async function portfolio(){
+  try{
+    const r=await fetch('index.html?t='+Date.now(),{cache:'no-store'}); if(!r.ok) throw 0;
+    const doc=new DOMParser().parseFromString(await r.text(),'text/html');
+    const line=doc.querySelector('[data-tab=pulpit] svg');
+    $('real').innerHTML=doc.getElementById('top').innerHTML.replace('id=eq','').replace('id="eq"','style="font-size:34px;font-weight:700;color:#c084fc"')+(line?line.outerHTML:'');
+    const g=$('real').querySelector('svg'); if(g){g.style.width='100%';g.style.height='120px'}
+  }catch(e){$('real').textContent='Nie udało się pobrać portfela.'}
+}
+portfolio(); setInterval(portfolio,60000);
 </script>
 </body>
 </html>
