@@ -28,7 +28,7 @@ main{max-width:1100px;margin:auto;padding:10px}
 .row button{background:transparent;border:1px solid var(--line);border-radius:8px;padding:6px 10px;font-size:13px}
 .row button.on{border-color:var(--up);color:var(--up)}
 #legend button.off{opacity:.35}
-#chart{height:58vh;min-height:320px}
+#market{width:100%;height:900px;border:0;margin-top:8px;display:block}
 #win{display:none;position:fixed;inset:0;z-index:20;background:var(--bg);flex-direction:column}
 #bar{display:flex;gap:12px;align-items:center;padding:10px;background:var(--card)}
 #back{background:var(--up);color:#04130c;border:0;border-radius:8px;padding:10px 16px}
@@ -43,17 +43,13 @@ main{max-width:1100px;margin:auto;padding:10px}
 <div class="dim">Saldo (wirtualne $)</div>
 <div id="saldo">…</div>
 <div class="dim" id="change"></div>
-<div class="row" id="range"></div>
-<div id="chart"></div>
-<div class="row" id="legend"></div>
-<div class="dim" id="msg">Zmiana ceny w % od początku wybranego okresu. Dotknij monetę, żeby ją ukryć.</div>
 </div>
+<iframe id="market" title="Wykres instrumentu" src="index.html"></iframe>
 </main>
 <div id="win">
 <div id="bar"><button id="back" type="button">← Biuro</button><b id="name"></b></div>
 <iframe id="frame" title="Zakładka bota"></iframe>
 </div>
-<script src="https://cdn.jsdelivr.net/npm/lightweight-charts@4.2.0/dist/lightweight-charts.standalone.production.js"></script>
 <script>
 const $=id=>document.getElementById(id);
 const el=(tag,text)=>{const n=document.createElement(tag);if(text!=null)n.textContent=text;return n};
@@ -63,7 +59,7 @@ const el=(tag,text)=>{const n=document.createElement(tag);if(text!=null)n.textCo
  ['wyniki','Wyniki','#ff9fd6'],['ryzyko','Ryzyko','#ff8a6b'],['backtest','Backtest','#7df0b0'],['kalendarz','Kalendarz','#9aa8ff']]
 .forEach(([tab,name,color])=>{
   const b=el('button');b.type='button';
-  b.innerHTML=`<svg viewBox="0 0 16 17" shape-rendering="crispEdges" aria-hidden="true"><path d="M7 0h2v1h1v1H9v1h1v1h2v1h1v1h1v2h1v5h-1v1h-1v1H4v-1H3v-1H2V8h1V6h1V5h1V4h1V3h2z" fill="${color}" stroke="#05080a" stroke-width=".5"/><path d="M7 1h2v2H7z" fill="#8fd16a"/><path d="M6 8h1v2H6zM9 8h1v2H9zM7 11h2v1H7z" fill="#1c1426"/><path d="M4 10h2v1H4zM10 10h2v1h-2z" fill="#ff6f91"/><path d="M4 15h8v2H4z" fill="#33454f"/></svg>`;
+  b.innerHTML=`<svg viewBox="0 0 20 22" shape-rendering="crispEdges" aria-hidden="true"><path d="M2 1h16v10H2z" fill="#05080a" stroke="#5d7580" stroke-width=".6"/><path d="M4 8h3V6h3v1h2V4h4" fill="none" stroke="${color}" stroke-width=".8"/><g transform="translate(2 3)"><path d="M7 0h2v1h1v1H9v1h1v1h2v1h1v1h1v2h1v5h-1v1h-1v1H4v-1H3v-1H2V8h1V6h1V5h1V4h1V3h2z" fill="${color}" stroke="#05080a" stroke-width=".5"/><path d="M7 1h2v2H7z" fill="#8fd16a"/><path d="M6 8h1v2H6zM9 8h1v2H9zM7 11h2v1H7z" fill="#1c1426"/><path d="M4 10h2v1H4zM10 10h2v1h-2z" fill="#ff6f91"/></g><path d="M0 16h20v2H0z" fill="#c98b5a"/><path d="M1 18h2v4H1zM17 18h2v4h-2z" fill="#8a5a3a"/><path d="M7 15h6v1H7z" fill="#e8f0ee"/></svg>`;
   b.append(el('span',name));
   b.onclick=()=>openTab(tab,name);
   $('team').append(b);
@@ -90,40 +86,44 @@ const RANGES=[['24h','15m',96],['7 dni','1h',168],['30 dni','4h',180],['1 rok','
 let range=0,gen=0,chart,news=[],events=[],prices={};
 const series={},hidden=new Set();
 
-// ---------- wykres ----------
-if(window.LightweightCharts){
-  chart=LightweightCharts.createChart($('chart'),{autoSize:true,
-    layout:{background:{color:'#121920'},textColor:'#8fa3a0'},
-    grid:{vertLines:{color:'#1a242c'},horzLines:{color:'#1a242c'}},
-    timeScale:{timeVisible:true},localization:{priceFormatter:v=>(v>0?'+':'')+v.toFixed(2)+'%'}});
-}else $('msg').textContent='Nie udało się wczytać biblioteki wykresu.';
-const legend={};
-COINS.forEach(([c,color])=>{
-  const b=el('button',c);b.type='button';b.style.borderColor=color;b.style.color=color;
-  b.onclick=()=>{hidden.has(c)?hidden.delete(c):hidden.add(c);b.classList.toggle('off');series[c]?.applyOptions({visible:!hidden.has(c)})};
-  legend[c]=b;$('legend').append(b);
-  if(chart)series[c]=chart.addLineSeries({color,lineWidth:2,priceLineVisible:false,lastValueVisible:false});
-});
-RANGES.forEach(([label],i)=>{
-  const b=el('button',label);b.type='button';if(!i)b.className='on';
-  b.onclick=()=>{range=i;[...$('range').children].forEach((n,j)=>n.classList.toggle('on',i===j));draw(true)};
-  $('range').append(b);
-});
-async function draw(fit){
-  if(!chart)return;
-  const mine=++gen,[,iv,limit]=RANGES[range];
-  await Promise.all(COINS.map(async([c])=>{
-    try{
-      const rows=await (await fetch(`${API}klines?symbol=${c}USDT&interval=${iv}&limit=${limit}`)).json();
-      if(mine!==gen)return;
-      const first=+rows[0][4],offset=new Date().getTimezoneOffset()*60;
-      series[c].setData(rows.map(r=>({time:r[0]/1000-offset,value:(r[4]/first-1)*100})));
-      const last=(rows[rows.length-1][4]/first-1)*100;
-      legend[c].textContent=`${c} ${last>0?'+':''}${last.toFixed(1)}%`;
-    }catch(e){if(mine===gen){series[c].setData([]);legend[c].textContent=c+' –'}}
-  }));
-  if(fit&&mine===gen)chart.timeScale().fitContent();
+// ---------- wykres jednego instrumentu (z zakładki Wykresy bota) ----------
+// skrypt wstrzykiwany do ramki: dodaje słupki wolumenu, EMA i wstęgi Bollingera
+function extras(){
+  const row=$('ovP').closest('p');
+  $('ovP').parentNode.lastChild.textContent=' profil wolumenu';
+  for(const [id,text,on] of [['xV','słupki wolumenu',true],['xE','EMA 50/200',false],['xB','wstęgi Bollingera',false]]){
+    const l=document.createElement('label'),c=document.createElement('input');c.type='checkbox';c.id=id;c.checked=on;c.onchange=()=>paintX();l.append(c,' '+text);row.append(l,' ');
+  }
+  let made=null;
+  function paintX(){
+    if(!live||!candles.length)return;
+    if(!made){
+      const add=(color)=>live.chart.addLineSeries({color,lineWidth:1,priceLineVisible:false,lastValueVisible:false,crosshairMarkerVisible:false});
+      made={v:live.chart.addHistogramSeries({priceScaleId:'vol',priceFormat:{type:'volume'},priceLineVisible:false,lastValueVisible:false}),
+        e1:add('#ffd84a'),e2:add('#6fd8ff'),b1:add('#8fa3a0'),b2:add('#8fa3a0')};
+      live.chart.priceScale('vol').applyOptions({scaleMargins:{top:.82,bottom:0}});
+    }
+    const close=candles.map(x=>x.close),at=(vals,from=0)=>candles.slice(from).map((x,i)=>({time:x.time,value:vals[i+from]}));
+    made.v.setData($('xV').checked?candles.map(x=>({time:x.time,value:x.volume||0,color:x.close>=x.open?'rgba(47,208,138,.5)':'rgba(255,107,107,.5)'})):[]);
+    made.e1.setData($('xE').checked?at(emaList(close,50)):[]);
+    made.e2.setData($('xE').checked?at(emaList(close,200)):[]);
+    const up=[],dn=[];
+    for(let i=19;i<close.length;i++){const w=close.slice(i-19,i+1),m=w.reduce((a,b)=>a+b)/20,d=Math.sqrt(w.reduce((a,b)=>a+(b-m)**2,0)/20);up[i]=m+2*d;dn[i]=m-2*d}
+    made.b1.setData($('xB').checked&&close.length>=20?at(up,19):[]);
+    made.b2.setData($('xB').checked&&close.length>=20?at(dn,19):[]);
+  }
+  setInterval(paintX,2000);
 }
+$('market').onload=()=>{
+  const f=$('market'),w=f.contentWindow,d=f.contentDocument;
+  if(!w.go)return;
+  const st=d.createElement('style');
+  st.textContent=THEME+'#top,#live,#warn,#pages{display:none}body{padding:0}.chart{height:440px}';
+  d.head.appendChild(st);
+  w.go('wykresy');
+  const sc=d.createElement('script');sc.textContent='('+extras+')()';d.body.appendChild(sc);
+  new ResizeObserver(()=>f.style.height=d.body.offsetHeight+24+'px').observe(d.body);
+};
 
 // ---------- pasek ----------
 const money=v=>'$'+(v>=100?v.toFixed(2):v.toPrecision(4));
@@ -172,8 +172,8 @@ async function portfolio(){
     buildTicker();
   }catch(e){$('saldo').textContent='brak danych'}
 }
-buildTicker();portfolio();ticker();draw(true);world();
-setInterval(ticker,5000);setInterval(()=>draw(false),60000);setInterval(portfolio,60000);setInterval(world,600000);
+buildTicker();portfolio();ticker();world();
+setInterval(ticker,5000);setInterval(portfolio,60000);setInterval(world,600000);
 </script>
 </body>
 </html>
