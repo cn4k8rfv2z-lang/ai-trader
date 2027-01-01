@@ -11,9 +11,9 @@ from concurrent.futures import ThreadPoolExecutor
 VERSION = "8.2"
 SYMBOLS = ["BTCUSDT", "ETHUSDT", "SOLUSDT", "XRPUSDT", "BNBUSDT", "ADAUSDT", "DOGEUSDT"]
 FOREX = ["EURUSD=X", "GBPUSD=X", "AUDUSD=X", "NZDUSD=X"]   # tylko pary kwotowane w USD
-OTHER = ["GC=F", "^GSPC", "^NDX", "^DJI"]                   # złoto, S&P 500, Nasdaq 100, Dow
+OTHER = ["GC=F", "^GSPC", "^NDX", "^DJI", "HE=F"]           # złoto, S&P 500, Nasdaq 100, Dow, lean hogs
 MARKETS = SYMBOLS + FOREX + OTHER
-NAMES = {"GC=F": "ZŁOTO", "^GSPC": "S&P500", "^NDX": "NASDAQ100", "^DJI": "DOW JONES"}
+NAMES = {"GC=F": "ZŁOTO", "^GSPC": "S&P500", "^NDX": "NASDAQ100", "^DJI": "DOW JONES", "HE=F": "LEAN HOGS"}
 START = 10_000.0
 RISK = 0.005            # 0,5% kapitału na transakcję
 DAY_LOSS = 0.02         # po -2% w ciągu dnia brak nowych pozycji
@@ -71,6 +71,8 @@ def costs(sym):
     """(prowizja, poślizg) dla danego rynku."""
     if sym in FOREX:
         return 0.00002, 0.00005
+    if sym == "HE=F":                  # szerszy spread niż na złocie i indeksach
+        return 0.0001, 0.0007
     if sym in OTHER:
         return 0.0001, 0.0001
     return FEE, SLIP
@@ -1336,7 +1338,7 @@ def render(s):
         ("dziennik", "Dziennik"), ("wyniki", "Wyniki"), ("ryzyko", "Ryzyko"), ("backtest", "Backtest"),
         ("kalendarz", "Kalendarz")))
     options = "".join(f'<optgroup label="{g}">' + "".join(f'<option value="{e(x)}">{e(name(x))}</option>' for x in group_) + "</optgroup>"
-                      for g, group_ in (("Krypto (na żywo)", SYMBOLS), ("Forex", FOREX), ("Złoto i indeksy", OTHER)))
+                      for g, group_ in (("Krypto (na żywo)", SYMBOLS), ("Forex", FOREX), ("Złoto, indeksy, surowce", OTHER)))
     return f"""<!doctype html><html lang=pl><meta charset=utf-8>
 <meta name=viewport content="width=device-width,initial-scale=1"><title>AI Trader</title>
 <style>{PAGE_CSS}</style>
