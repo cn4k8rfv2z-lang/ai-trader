@@ -29,10 +29,27 @@ main{max-width:1100px;margin:auto;padding:10px}
 .row button.on{border-color:var(--up);color:var(--up)}
 #legend button.off{opacity:.35}
 #market{width:100%;height:900px;border:0;margin-top:8px;display:block}
-#win{display:none;position:fixed;inset:0;z-index:20;background:var(--bg);flex-direction:column}
+#win{position:fixed;inset:0;z-index:20;background:var(--bg);flex-direction:column}
 #bar{display:flex;gap:12px;align-items:center;padding:10px;background:var(--card)}
 #back{background:var(--up);color:#04130c;border:0;border-radius:8px;padding:10px 16px}
 #frame{flex:1;width:100%;border:0}
+#team svg{max-width:130px}
+.bob{animation:bob 1.6s ease-in-out var(--d) infinite}
+.hl,.hr{animation:type .36s steps(1) var(--d) infinite}.hr{animation-delay:calc(var(--d) + .18s)}
+.scr{stroke-dasharray:14 3;animation:scr 1.4s linear var(--d) infinite}
+.eyes{transform-box:fill-box;transform-origin:center;animation:blink 4s var(--d) infinite}
+#team button{transition:transform .2s,border-color .2s}
+#team button:hover,#team button:active{border-color:var(--up);transform:translateY(-2px)}
+#team button.jump svg{animation:jump .45s ease-out}
+@keyframes bob{50%{transform:translateY(-3px)}}
+@keyframes type{50%{transform:translateY(-3px)}}
+@keyframes scr{to{stroke-dashoffset:-34}}
+@keyframes blink{0%,94%,100%{transform:scaleY(1)}97%{transform:scaleY(.1)}}
+@keyframes jump{40%{transform:translateY(-10px) scale(1.15)}}
+#win{display:flex;visibility:hidden;opacity:0;transform:scale(.15);transition:transform .38s cubic-bezier(.2,.8,.2,1),opacity .28s,visibility 0s .38s}
+#win.open{visibility:visible;opacity:1;transform:none;transition:transform .42s cubic-bezier(.2,.8,.2,1),opacity .28s}
+#frame{transition:opacity .35s}
+@media (prefers-reduced-motion:reduce){.bob,.hl,.hr,.scr,.eyes,#team button.jump svg{animation:none}#win,#win.open{transform:none;transition:none}}
 </style>
 </head>
 <body>
@@ -59,24 +76,37 @@ const el=(tag,text)=>{const n=document.createElement(tag);if(text!=null)n.textCo
  ['wyniki','Wyniki','#ff9fd6'],['ryzyko','Ryzyko','#ff8a6b'],['backtest','Backtest','#7df0b0'],['kalendarz','Kalendarz','#9aa8ff']]
 .forEach(([tab,name,color])=>{
   const b=el('button');b.type='button';
-  b.innerHTML=`<svg viewBox="0 0 20 22" shape-rendering="crispEdges" aria-hidden="true"><path d="M2 1h16v10H2z" fill="#05080a" stroke="#5d7580" stroke-width=".6"/><path d="M4 8h3V6h3v1h2V4h4" fill="none" stroke="${color}" stroke-width=".8"/><g transform="translate(2 3)"><path d="M7 0h2v1h1v1H9v1h1v1h2v1h1v1h1v2h1v5h-1v1h-1v1H4v-1H3v-1H2V8h1V6h1V5h1V4h1V3h2z" fill="${color}" stroke="#05080a" stroke-width=".5"/><path d="M7 1h2v2H7z" fill="#8fd16a"/><path d="M6 8h1v2H6zM9 8h1v2H9zM7 11h2v1H7z" fill="#1c1426"/><path d="M4 10h2v1H4zM10 10h2v1h-2z" fill="#ff6f91"/></g><path d="M0 16h20v2H0z" fill="#c98b5a"/><path d="M1 18h2v4H1zM17 18h2v4h-2z" fill="#8a5a3a"/><path d="M7 15h6v1H7z" fill="#e8f0ee"/></svg>`;
+  b.innerHTML=`<svg viewBox="0 0 100 84" shape-rendering="crispEdges" aria-hidden="true">
+<path d="M4 24h20v-8h52v8h20v28H80v-10H20v10H4z" fill="#33454f" stroke="#05080a" stroke-width="1.5"/>
+<path d="M7 11l19-5v19L7 30zM29 4h42v19H29zM74 6l19 5v19l-19-5z" fill="#05080a" stroke="#7f9aa6" stroke-width="2"/>
+<path class="scr" d="M10 25h4v-4h4v2h4v-6h3M33 19h6v-5h6v3h6V9h6v5h10M77 12h12M77 17h9M77 22h12" fill="none" stroke="${color}" stroke-width="2"/>
+<path d="M32 46h36v30H32z" fill="#17232b"/>
+<g class="bob"><path d="M37 56h26v18H37z" fill="#243340"/><path d="M47 56h6v3h-2v8h-2v-8h-2z" fill="#eef0ff"/>
+<path d="M48 22h4v4h3v4h6v4h4v4h3v14h-3v4h-5v3H40v-3h-5v-4h-3V38h3v-4h4v-4h6v-4h3z" fill="${color}" stroke="#05080a" stroke-width="1.5"/>
+<path d="M48 22h4v6h-4z" fill="#8fd16a"/><path d="M39 36h3v16h-3zM58 36h3v16h-3z" fill="#fff" opacity=".45"/>
+<path class="eyes" d="M43 42h3v5h-3zM54 42h3v5h-3z" fill="#1c1426"/><path d="M47 50h6v2h-6z" fill="#1c1426"/><path d="M37 48h4v3h-4zM59 48h4v3h-4z" fill="#ff6f91"/></g>
+<path d="M18 70h64v8H18z" fill="#c98b5a"/><path d="M22 78h6v6h-6zM72 78h6v6h-6z" fill="#8a5a3a"/><path d="M39 70h22v4H39z" fill="#e8f0ee"/>
+<path class="hl" d="M34 66h9v5h-9z" fill="${color}" stroke="#05080a"/><path class="hr" d="M57 66h9v5h-9z" fill="${color}" stroke="#05080a"/></svg>`;
+  b.style.setProperty('--d',(-$('team').children.length*.37)+'s');
   b.append(el('span',name));
-  b.onclick=()=>openTab(tab,name);
+  b.onclick=()=>{b.classList.add('jump');openTab(tab,name,b);setTimeout(()=>b.classList.remove('jump'),500)};
   $('team').append(b);
 });
 
 // ---------- zakładki bota ----------
 const THEME='nav{display:none}body{background:#0a0e12;color:#e8f0ee}.card,button,select,svg{background:#121920;border-color:#233039;color:#e8f0ee}'+
  '.big,.tiles b,h3,a,summary{color:#2fd08a}.dim{color:#8fa3a0}td,th{border-color:#233039}.bar,button.on{background:#1d8f60}polyline{stroke:#2fd08a}';
-function openTab(tab,name){
-  $('name').textContent=name;$('win').style.display='flex';document.body.style.overflow='hidden';
-  const f=$('frame');f.style.visibility='hidden';
+let closing;
+function openTab(tab,name,from){
+  clearTimeout(closing);const r=from.getBoundingClientRect();$('win').style.transformOrigin=`${r.left+r.width/2}px ${r.top+r.height/2}px`;
+  $('name').textContent=name;$('win').classList.add('open');document.body.style.overflow='hidden';
+  const f=$('frame');f.style.opacity=0;
   f.onload=()=>{const w=f.contentWindow;
     if(w.go){const st=w.document.createElement('style');st.textContent=THEME;w.document.head.appendChild(st);w.go(tab)}
-    f.style.visibility='visible'};
+    f.style.opacity=1};
   f.src='index.html?t='+Date.now();
 }
-$('back').onclick=()=>{$('win').style.display='none';document.body.style.overflow='';$('frame').src='about:blank'};
+$('back').onclick=()=>{$('win').classList.remove('open');document.body.style.overflow='';closing=setTimeout(()=>$('frame').src='about:blank',400)};
 
 // ---------- dane ----------
 const COINS=[['BTC','#f7931a'],['ETH','#8c9eff'],['SOL','#14f195'],['BNB','#f3ba2f'],['XRP','#d0d7de'],['ADA','#3b82f6'],['DOGE','#c2a633'],
