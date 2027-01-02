@@ -698,10 +698,22 @@ def hog_signal(bars, ind, i):
     return None
 
 
+HOG_JUMP = 0.03             # zmiana zamknięcia o ponad 3% w jednej świecy
+HOG_RANGE = 0.04            # albo zasięg świecy ponad 4%
+
+
+def hog_jumps(bars):
+    """Numery świec z nienaturalnym skokiem (błąd danych, zmiana kontraktu albo prawdziwy szok)."""
+    return {i for i in range(1, len(bars))
+            if abs(bars[i][4] / bars[i - 1][4] - 1) > HOG_JUMP
+            or (bars[i][2] - bars[i][3]) / bars[i - 1][4] > HOG_RANGE}
+
+
 def hog_sim(bars, start):
     """Osobny wirtualny portfel świń. Sygnał na zamkniętej świecy, wejście na otwarciu następnej."""
     fee, slip = costs(HOG)
     ind = hog_indicators(bars)
+    jumps = hog_jumps(bars)
     eq, peak, dd, pos, pending, trades = START, START, 0.0, None, None, []
 
     def close(price, t, why):
@@ -712,7 +724,8 @@ def hog_sim(bars, start):
         peak = max(peak, eq)
         dd = max(dd, 1 - eq / peak)
         trades.append({"d": pos["d"], "t_open": pos["t"], "t_close": t, "entry": pos["entry"], "exit": price,
-                       "pnl": pnl, "r": pnl / pos["risk"], "why": why})
+                       "pnl": pnl, "r": pnl / pos["risk"], "why": why,
+                       "jump": any(k in jumps for k in range(pos["i"] - 3, i + 1))})
         pos = None
 
     for i in range(30, len(bars)):
@@ -747,7 +760,8 @@ def hog_sim(bars, start):
             "win": round(100 * sum(x["pnl"] > 0 for x in trades) / len(trades)) if trades else None,
             "pf": round(wins / losses, 2) if losses else None,
             "rsi": ind[-1]["rsi"], "lo": ind[-1]["lo"], "hi": ind[-1]["hi"], "price": bars[-1][4],
-            "spikes": sum(x[2] - x[3] > 5 * typical for x in bars) if typical else 0, "bars": len(bars)}
+            "spikes": sum(x[2] - x[3] > 5 * typical for x in bars) if typical else 0, "bars": len(bars),
+            "jumps": [(bars[k][0], bars[k - 1][4], bars[k][4], bars[k][2], bars[k][3]) for k in sorted(jumps) if bars[k][0] > start]}
 
 
 def update_hog(s):
@@ -784,6 +798,32 @@ def hog_trades(trades):
                    "wynik $": round(x["pnl"], 2), "R": round(x["r"], 2)} for x in trades[-20:][::-1]])
 
 
+def hog_data_check(res):
+    """Ile z wyniku zależy od podejrzanych świec i od pojedynczych trafień."""
+    trades = res["trades"]
+    clean = [x for x in trades if not x["jump"]]
+    total, kept = sum(x["pnl"] for x in trades), sum(x["pnl"] for x in clean)
+    rest = total - sum(sorted((x["pnl"] for x in trades if x["pnl"] > 0), reverse=True)[:2])
+    if not res["jumps"]:
+        verdict = "Nie znalazłem nienaturalnych skoków w tych danych."
+    elif total <= 0:
+        verdict = "Strategia nie zarabia nawet z uwzględnieniem skoków."
+    elif kept <= 0:
+        verdict = "Zysk znika bez transakcji przy skokach. Nie można mu ufać."
+    else:
+        verdict = "Zysk zostaje także bez transakcji przy skokach."
+    if total > 0 and rest <= 0:
+        verdict += " Bez 2 najlepszych trafień zysku nie ma."
+    rows = [{"kiedy": when(t), "z": num(a), "na": num(b), "zmiana %": round(100 * (b / a - 1), 1),
+             "maks.": num(h), "min.": num(low)} for t, a, b, h, low in res["jumps"][-15:][::-1]]
+    return (f"<h3>Sprawdzenie danych</h3><div class=card><b>{e(verdict)}</b></div>"
+            + tiles([("skoki w danych", len(res["jumps"])),
+                     ("wszystkie transakcje", f"{total:+.0f} $ ({len(trades)})"),
+                     ("bez tych przy skokach", f"{kept:+.0f} $ ({len(clean)})"),
+                     ("bez 2 najlepszych", f"{rest:+.0f} $")])
+            + (f"<h3>Ostatnie skoki</h3>{table(rows)}" if rows else ""))
+
+
 def hog_test(res, title, note):
     if not res:
         return f"<h3>{title}</h3><p class=dim>Brak danych.</p>"
@@ -801,6 +841,7 @@ def hog_test(res, title, note):
             + tiles([("trafione", f"{res['win']}%"), ("profit factor", res["pf"] or "–"),
                      ("najgorszy spadek", f"{100 * res['dd']:.2f}%"),
                      ("1. / 2. połowa", f"{first:+.0f} $ / {second:+.0f} $")])
+            + hog_data_check(res)
             + "<h3>Po miesiącach</h3>"
             + table([{"miesiąc": m, "transakcje": len(v), "wynik $": round(sum(v), 2)} for m, v in sorted(months.items())])
             + "<h3>Ostatnie transakcje</h3>" + hog_trades(res["trades"]))
