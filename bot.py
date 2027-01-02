@@ -78,7 +78,37 @@ def costs(sym):
     return FEE, SLIP
 
 
+HOG_MONTHS = ((2, "G"), (4, "J"), (5, "K"), (6, "M"), (7, "N"), (8, "Q"), (10, "V"), (12, "Z"))
+HOG_SRC = {}                # skąd wzięły się świece świń, osobno dla każdego interwału
+
+
+def hog_contract(t=None):
+    """Najbliższy kontrakt na świnie; od 6. dnia miesiąca wygaśnięcia bierzemy następny."""
+    g = time.gmtime(time.time() if t is None else t)
+    for year in (g.tm_year, g.tm_year + 1):
+        for month, code in HOG_MONTHS:
+            if (year, month, 5) >= (g.tm_year, g.tm_mon, g.tm_mday):
+                return f"HE{code}{year % 100:02d}.CME"
+
+
 def yahoo_chart(sym, interval, spans):
+    """Świece z Yahoo. Dla świń najpierw jeden kontrakt, bo seria HE=F miesza dwa."""
+    if sym != "HE=F":
+        return yahoo_raw(sym, interval, spans)
+    contract = hog_contract()
+    try:
+        r = yahoo_raw(contract, interval, spans)
+        if sum(x is not None for x in r["indicators"]["quote"][0]["close"]) >= 100:
+            HOG_SRC[interval] = contract
+            return r
+    except Exception:
+        pass
+    r = yahoo_raw(sym, interval, spans)
+    HOG_SRC[interval] = sym
+    return r
+
+
+def yahoo_raw(sym, interval, spans):
     """Pierwsza odpowiedź Yahoo, w której są świece."""
     problem = "brak świec"
     for span in spans:
@@ -782,10 +812,13 @@ def update_hog(s):
             continue
         hog["error"] = ""
         HOG_SIM[tf] = hog_sim(rows, 0)
+        HOG_SIM[tf]["source"] = (HOG_SRC.get(interval), rows[0][0], rows[-1][0])
         if tf == "1h":
             year = [x for x in rows if x[0] > time.time() - 365 * 86400 - 40 * 86400]
             HOG_SIM["year"] = hog_sim(year, time.time() - 365 * 86400)
-            HOG_SIM["live"] = hog_sim(rows, hog["start"])
+            HOG_SIM["year"]["source"] = HOG_SIM[tf]["source"]
+            if HOG_SRC.get(interval) != HOG:           # na mieszanych danych nie gramy
+                HOG_SIM["live"] = hog_sim(rows, hog["start"])
 
 
 INTERVALS = (("15m", "15 minut"), ("30m", "30 minut"), ("1h", "1 godzina"), ("2h", "2 godziny"),
@@ -847,6 +880,16 @@ def hog_test(res, title, note):
             + "<h3>Ostatnie transakcje</h3>" + hog_trades(res["trades"]))
 
 
+def hog_source(res):
+    """Opis danych pod testem: który kontrakt i z jakich dni."""
+    src, first, last = (res or {}).get("source") or (None, 0, 0)
+    if not src:
+        return ""
+    name = "mieszana seria HE=F (niewiarygodna)" if src == HOG else f"jeden kontrakt {src.split('.')[0]}"
+    day = lambda t: time.strftime("%d.%m.%Y", time.gmtime(t))
+    return f" Dane: {name}, od {day(first)} do {day(last)}."
+
+
 def hog_page(s):
     hog = s.get("hog") or {}
     options = "".join(f"<option value={v}{' selected' if v == '1h' else ''}>{n}</option>" for v, n in INTERVALS)
@@ -873,15 +916,18 @@ def hog_page(s):
                + (hog_trades(live["trades"]) if live["n"] else "<p class=dim>Od włączenia nie ma jeszcze zamkniętych transakcji.</p>"))
     warn = ""
     h1 = HOG_SIM.get("1h")
+    if h1 and (h1.get("source") or ("",))[0] == HOG:
+        warn = (f"<p class=warn>Yahoo nie dało kontraktu {hog_contract().split('.')[0]}. Pokazuję starą, mieszaną serię. "
+                "Wynikom nie ufaj, handel na żywo jest wstrzymany.</p>")
     if h1 and h1["spikes"] > h1["bars"] * 0.01:
-        warn = (f"<p class=warn>Uwaga: {h1['spikes']} z {h1['bars']} świec godzinowych ma zasięg ponad 5 razy większy od typowego. "
+        warn += (f"<p class=warn>Uwaga: {h1['spikes']} z {h1['bars']} świec godzinowych ma zasięg ponad 5 razy większy od typowego. "
                 "To mogą być błędy danych, a wtedy wynik testu jest zawyżony albo zaniżony.</p>")
     return (f"<h3>Lean hogs: gra na dołkach i górkach</h3><p class=dim>Osobna strategia i osobny wirtualny portfel, tylko na świniach. "
             f"LONG, gdy cena spadnie pod dolną wstęgę, RSI jest poniżej 30 i świeca zawraca w górę. SHORT odwrotnie. "
             f"Wyjście na przeciwnej wstędze, na stopie albo po {HOG_BARS_IN_TRADE} świecach.</p>"
             f"<p class=warn>{e(hog.get('error', ''))}</p>{warn}{chart}<h3>Teraz</h3>{now}"
-            + hog_test(HOG_SIM.get("year"), "Backtest: ostatni rok (1H)", "Z prowizją i poślizgiem. Dane Yahoo.")
-            + hog_test(HOG_SIM.get("15m"), "Dla porównania: 15 minut (ok. 60 dni)", "Ta sama strategia na krótszych świecach.")
+            + hog_test(HOG_SIM.get("year"), "Backtest: do roku wstecz (1H)", "Z prowizją i poślizgiem." + hog_source(HOG_SIM.get("year")))
+            + hog_test(HOG_SIM.get("15m"), "Dla porównania: 15 minut (ok. 60 dni)", "Ta sama strategia na krótszych świecach." + hog_source(HOG_SIM.get("15m")))
             + "<p class=dim>Wynik z przeszłości nie gwarantuje zysku.</p>")
 
 
