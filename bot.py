@@ -663,120 +663,185 @@ def hog_rows(interval, spans, sec):
             if None not in (o, h, l, c) and t + sec <= time.time()]
 
 
-def hog_run(data, entry, start):
-    """Strategia z progiem jak na żywo, wejścia na świecach `entry`, od chwili `start`."""
-    bars = data[entry]
-    times = {tf: [x[0] for x in data[tf]] for tf in ("1d", "4h", "1h")}
-    b, cache, why, best, first = new_book(), {}, {}, 0, None
-    for i in range(60, len(bars)):
-        candle, t = bars[i], bars[i][0]
-        if t < start:
-            continue
-        ends = {tf: bisect.bisect_right(times[tf], t) for tf in times}
-        if min(ends.values()) < 60:
-            continue
-        first = first or t
-        roll_day(b, t)
-        manage(b, HOG, candle)
-        key = tuple(ends.values())
-        if key not in cache:
-            cache[key] = context(*(data[tf][max(0, ends[tf] - 200):ends[tf]] for tf in ("1d", "4h", "1h")), HOG)
-        ctx = cache[key]
-        reversal(b, HOG, ctx, candle[4], t)
-        sig = evaluate(ctx, bars[max(0, i - 99):i + 1], HOG)
-        if sig:
-            best = max(best, sig["score"])
-            for reason in sig["veto"] or (["za mało punktów"] if sig["score"] < MIN_SCORE else []):
-                why[reason] = why.get(reason, 0) + 1
-            open_position(b, HOG, sig, sig["price"], t, MIN_SCORE)
-        track_dd(b)
-    closed = b["closed"]
-    months = {}
-    for x in closed:
-        months.setdefault(time.strftime("%Y-%m", time.gmtime(x["t_open"])), []).append(x["pnl"])
-    return {"row": stats(b), "n": len(closed), "pnl": round(sum(x["pnl"] for x in closed), 2),
-            "days": round((bars[-1][0] - first) / 86400) if first else 0, "best": best,
-            "why": [{"powód odrzucenia": k, "ile razy": v} for k, v in sorted(why.items(), key=lambda x: -x[1])[:5]],
-            "months": [{"miesiąc": m, "transakcje": len(v), "wynik $": round(sum(v), 2)} for m, v in sorted(months.items())],
-            "trades": [{"wejście": when(x["t_open"]), "kierunek": x["side"], "wynik $": round(x["pnl"], 2),
-                        "R": round(x["r"], 2), "wyjście": x["why"]} for x in closed[-15:][::-1]]}
+HOG_SIM = {}                # wyniki strategii świń z tego uruchomienia
+HOG_BARS_IN_TRADE = 50      # po tylu świecach zamykamy, nawet bez celu
 
 
-def hog_backtest():
-    """Dwa testy: 5M jak na żywo (Yahoo daje najwyżej 60 dni) i rok z wejściami na świecach 1H."""
-    h1 = hog_rows("60m", ("2y", "1y"), 3600)
-    groups = {}
-    for x in h1:
-        groups.setdefault(int((x[0] - 1) // 14400), []).append(x)
-    h4 = [(g[-1][0], g[0][1], max(x[2] for x in g), min(x[3] for x in g), g[-1][4],
-           sum(x[5] for x in g), sum(x[6] for x in g)) for _, g in sorted(groups.items())]
-    data = {"1h": h1, "4h": h4, "1d": hog_rows("1d", ("5y", "2y"), 86400),
-            "5m": hog_rows("5m", ("60d", "1mo"), 300)}
-    return {"short": hog_run(data, "5m", 0), "year": hog_run(data, "1h", time.time() - 365 * 86400)}
+def hog_indicators(bars):
+    """Dla każdej świecy: wstęgi (20, 2), RSI 14, ATR 14. Tylko z danych do tej świecy."""
+    out, up, dn, atr = [], 0.0, 0.0, 0.0
+    for i, (_, o, h, l, c, *_rest) in enumerate(bars):
+        prev = bars[i - 1][4] if i else c
+        up = (up * 13 + max(c - prev, 0)) / 14
+        dn = (dn * 13 + max(prev - c, 0)) / 14
+        atr = (atr * 13 + max(h - l, abs(h - prev), abs(l - prev))) / 14
+        w = [x[4] for x in bars[max(0, i - 19):i + 1]]
+        mid = sum(w) / len(w)
+        dev = (sum((v - mid) ** 2 for v in w) / len(w)) ** 0.5
+        rsi = 100 - 100 / (1 + up / dn) if dn else (100 if up else 50)
+        out.append({"lo": mid - 2 * dev, "mid": mid, "hi": mid + 2 * dev, "rsi": rsi, "atr": atr})
+    return out
+
+
+def hog_signal(bars, ind, i):
+    """LONG: dołek pod wstęgą z niskim RSI i świeca zawracająca w górę. SHORT odwrotnie."""
+    if i < 30:
+        return None
+    _, o, h, l, c, *_rest = bars[i]
+    last = range(i - 2, i + 1)
+    if (any(bars[k][3] < ind[k]["lo"] for k in last) and min(ind[k]["rsi"] for k in last) < 30
+            and c > o and c > bars[i - 1][4] and c < ind[i]["mid"]):
+        return 1, min(bars[k][3] for k in last) - 0.5 * ind[i]["atr"]
+    if (any(bars[k][2] > ind[k]["hi"] for k in last) and max(ind[k]["rsi"] for k in last) > 70
+            and c < o and c < bars[i - 1][4] and c > ind[i]["mid"]):
+        return -1, max(bars[k][2] for k in last) + 0.5 * ind[i]["atr"]
+    return None
+
+
+def hog_sim(bars, start):
+    """Osobny wirtualny portfel świń. Sygnał na zamkniętej świecy, wejście na otwarciu następnej."""
+    fee, slip = costs(HOG)
+    ind = hog_indicators(bars)
+    eq, peak, dd, pos, pending, trades = START, START, 0.0, None, None, []
+
+    def close(price, t, why):
+        nonlocal eq, peak, dd, pos
+        price *= 1 - pos["d"] * slip
+        pnl = pos["d"] * (price - pos["entry"]) * pos["qty"] - fee * pos["qty"] * (price + pos["entry"])
+        eq += pnl
+        peak = max(peak, eq)
+        dd = max(dd, 1 - eq / peak)
+        trades.append({"d": pos["d"], "t_open": pos["t"], "t_close": t, "entry": pos["entry"], "exit": price,
+                       "pnl": pnl, "r": pnl / pos["risk"], "why": why})
+        pos = None
+
+    for i in range(30, len(bars)):
+        t, o, h, l, c, *_rest = bars[i]
+        if pending and t > start:
+            d, stop = pending
+            if pos and pos["d"] != d:
+                close(o, t, "sygnał w drugą stronę")
+            entry = o * (1 + d * slip)
+            if not pos and d * (entry - stop) > 0:
+                risk = eq * RISK
+                qty = min(risk / abs(entry - stop), eq / entry)
+                pos = {"d": d, "entry": entry, "stop": stop, "qty": qty, "risk": abs(entry - stop) * qty,
+                       "t": t, "i": i}
+        if pos:
+            d, stop, goal = pos["d"], pos["stop"], ind[i - 1]["hi" if pos["d"] == 1 else "lo"]
+            bad, good = (l, h) if d == 1 else (h, l)
+            if d * (bad - stop) <= 0:               # gdy w jednej świecy oba poziomy, liczymy stop
+                close(o if d * (o - stop) <= 0 else stop, t, "stop")
+            elif d * (good - goal) >= 0 and d * (goal - pos["entry"]) > 0:
+                close(o if d * (o - goal) >= 0 else goal, t, "górka" if d == 1 else "dołek")
+            elif i - pos["i"] >= HOG_BARS_IN_TRADE:
+                close(c, t, "limit czasu")
+        pending = hog_signal(bars, ind, i)
+
+    wins = sum(x["pnl"] for x in trades if x["pnl"] > 0)
+    losses = -sum(x["pnl"] for x in trades if x["pnl"] <= 0)
+    ranges = sorted(x[2] - x[3] for x in bars)
+    typical = ranges[len(ranges) // 2]
+    return {"trades": trades, "open": pos, "eq": eq, "dd": dd, "signal": pending,
+            "n": len(trades), "pnl": eq - START,
+            "win": round(100 * sum(x["pnl"] > 0 for x in trades) / len(trades)) if trades else None,
+            "pf": round(wins / losses, 2) if losses else None,
+            "rsi": ind[-1]["rsi"], "lo": ind[-1]["lo"], "hi": ind[-1]["hi"], "price": bars[-1][4],
+            "spikes": sum(x[2] - x[3] > 5 * typical for x in bars) if typical else 0, "bars": len(bars)}
 
 
 def update_hog(s):
-    """Backtest raz na dobę; błąd nie może zatrzymać robota."""
+    """Liczy strategię świń; błąd nie może zatrzymać robota."""
     hog = s.setdefault("hog", {})
-    hog.pop("daily", None)
-    if "year" not in (hog.get("res") or {}) or time.time() - hog.get("t", 0) > 86400:
+    for old in ("daily", "res", "t"):
+        hog.pop(old, None)
+    hog.setdefault("start", time.time())
+    for tf, interval, spans, sec in (("15m", "15m", ("60d", "1mo"), 900), ("1h", "60m", ("2y", "1y"), 3600),
+                                     ("1d", "1d", ("5y", "2y"), 86400)):
         try:
-            hog.update(res=hog_backtest(), t=time.time(), error="")
+            rows = hog_rows(interval, spans, sec)
         except Exception as e:
             hog["error"] = f"{type(e).__name__}: {e}"
-    try:
-        HOG_BARS["1d"] = [list(x[:6]) for x in hog_rows("1d", ("5y", "2y"), 86400)][-1250:]
-    except Exception:
-        pass
-    for tf, interval, spans, sec in (("15m", "15m", ("60d", "1mo"), 900), ("1h", "60m", ("2y", "1y"), 3600)):
-        try:
-            HOG_BARS[tf] = [list(x[:6]) for x in hog_rows(interval, spans, sec)][-1200:]
-        except Exception:
-            pass
-
-
-def hog_result(res, title, note):
-    if not res["n"]:
-        verdict = "Strategia nie otworzyła ani jednej transakcji, więc nie ma czego oceniać."
-    else:
-        verdict = f"{'Zysk' if res['pnl'] > 0 else 'Strata'} {res['pnl']:+.2f} $ na {res['n']} transakcjach."
-        if res["n"] < 30:
-            verdict += " To za mało, żeby wyciągać wnioski."
-    out = (f"<h3>{title}</h3><div class=card><b>{e(verdict)}</b></div><p class=dim>Zbadane ok. {res['days']} dni. {note} "
-           f"Najwyższa ocena setupu: {res['best']}/100 (próg {MIN_SCORE}).</p>")
-    if res["n"]:
-        out += f"{table([res['row']])}<h3>Po miesiącach</h3>{table(res['months'])}<h3>Ostatnie transakcje</h3>{table(res['trades'])}"
-    if res["why"]:
-        out += f"<h3>Co najczęściej blokowało wejście</h3>{table(res['why'])}"
-    return out
+            continue
+        HOG_BARS[tf] = [list(x[:6]) for x in rows][-1200:]
+        if tf == "1d":
+            continue
+        hog["error"] = ""
+        HOG_SIM[tf] = hog_sim(rows, 0)
+        if tf == "1h":
+            year = [x for x in rows if x[0] > time.time() - 365 * 86400 - 40 * 86400]
+            HOG_SIM["year"] = hog_sim(year, time.time() - 365 * 86400)
+            HOG_SIM["live"] = hog_sim(rows, hog["start"])
 
 
 INTERVALS = (("15m", "15 minut"), ("30m", "30 minut"), ("1h", "1 godzina"), ("2h", "2 godziny"),
              ("4h", "4 godziny"), ("1d", "1 dzień"), ("1w", "1 tydzień"), ("1M", "1 miesiąc"))
 
 
+def hog_trades(trades):
+    return table([{"wejście": when(x["t_open"]), "kierunek": "LONG" if x["d"] == 1 else "SHORT",
+                   "cena wej.": num(x["entry"]), "cena wyj.": num(x["exit"]), "wyjście": x["why"],
+                   "wynik $": round(x["pnl"], 2), "R": round(x["r"], 2)} for x in trades[-20:][::-1]])
+
+
+def hog_test(res, title, note):
+    if not res:
+        return f"<h3>{title}</h3><p class=dim>Brak danych.</p>"
+    if not res["n"]:
+        return f"<h3>{title}</h3><div class=card><b>Zero transakcji.</b></div><p class=dim>{note}</p>"
+    verdict = f"{'Zysk' if res['pnl'] > 0 else 'Strata'} {res['pnl']:+.2f} $ na {res['n']} transakcjach."
+    if res["n"] < 30:
+        verdict += " To za mało, żeby wyciągać wnioski."
+    months, half = {}, res["trades"][len(res["trades"]) // 2]["t_open"]
+    for x in res["trades"]:
+        months.setdefault(time.strftime("%Y-%m", time.gmtime(x["t_open"])), []).append(x["pnl"])
+    first = sum(x["pnl"] for x in res["trades"] if x["t_open"] < half)
+    second = sum(x["pnl"] for x in res["trades"] if x["t_open"] >= half)
+    return (f"<h3>{title}</h3><div class=card><b>{e(verdict)}</b></div><p class=dim>{note}</p>"
+            + tiles([("trafione", f"{res['win']}%"), ("profit factor", res["pf"] or "–"),
+                     ("najgorszy spadek", f"{100 * res['dd']:.2f}%"),
+                     ("1. / 2. połowa", f"{first:+.0f} $ / {second:+.0f} $")])
+            + "<h3>Po miesiącach</h3>"
+            + table([{"miesiąc": m, "transakcje": len(v), "wynik $": round(sum(v), 2)} for m, v in sorted(months.items())])
+            + "<h3>Ostatnie transakcje</h3>" + hog_trades(res["trades"]))
+
+
 def hog_page(s):
-    b, hog = s["book"], s.get("hog") or {}
-    res, a = hog.get("res") or {}, s["analysis"].get(HOG)
-    options = "".join(f"<option value={v}{' selected' if v == '1d' else ''}>{n}</option>" for v, n in INTERVALS)
+    hog = s.get("hog") or {}
+    options = "".join(f"<option value={v}{' selected' if v == '1h' else ''}>{n}</option>" for v, n in INTERVALS)
+    marks = []
+    for x in (HOG_SIM.get("1h") or {}).get("trades", [])[-60:]:
+        marks.append([x["t_open"], x["d"], "LONG" if x["d"] == 1 else "SHORT"])
+        marks.append([x["t_close"], 0, f"{x['pnl']:+.0f}$"])
     chart = (f"<label>Interwał <select id=hsel>{options}</select></label><p id=hinfo class=dim></p>"
              "<div id=hchart class=chart></div>"
-             "<p class=dim>Słupki na dole to wolumen. Żółta linia: średnia z 20 świec, niebieska: z 50. "
-             "Dotknij świecy, żeby zobaczyć jej ceny i wolumen.</p>"
-             f"<script type=\"application/json\" id=hogbars>{json.dumps(HOG_BARS)}</script>") if HOG_BARS else \
+             "<p class=dim>Na 1 godzinie strzałki pokazują wejścia strategii, kółka wyjścia. Słupki na dole to wolumen.</p>"
+             f"<script type=\"application/json\" id=hogbars>{json.dumps(HOG_BARS)}</script>"
+             f"<script type=\"application/json\" id=hogmarks>{json.dumps(marks)}</script>") if HOG_BARS else \
         "<p class=dim>Brak danych do wykresu.</p>"
-    now = (f"<div class=card><b>{a['score']}/100</b> · {e(a['decision_status'])}<br><span class=dim>1D {a['trend_1d']} · "
-           f"4H {a['trend_4h']} · 1H {a['trend_1h']}</span><br>{e(a['reason'])}</div>") if a else "<p class=dim>Brak analizy.</p>"
-    closed = [x for x in b["closed"] if x["sym"] == HOG]
-    live = (f"<p>Zamknięte transakcje: {len(closed)}, razem {sum(x['pnl'] for x in closed):+.2f} $.</p>"
-            if closed else "<p class=dim>Na żywo nie ma jeszcze zamkniętych transakcji na świniach.</p>")
-    if "year" in res:
-        test = (hog_result(res["year"], "Backtest: ostatni rok", "Wejścia na świecach 1H (to nie to samo co na żywo, "
-                           "bo Yahoo nie daje roku świec 5M). Z prowizją i poślizgiem, bez AI.")
-                + hog_result(res["short"], "Backtest: 5M jak na żywo", "Z prowizją i poślizgiem, bez AI."))
-    else:
-        test = f"<h3>Backtest</h3><p class=dim>Jeszcze się nie policzył. {e(hog.get('error', ''))}</p>"
-    return f"<h3>Lean hogs</h3>{chart}<h3>Teraz</h3>{now}<h3>Na żywo</h3>{live}{test}"
+    live, now = HOG_SIM.get("live"), ""
+    if live:
+        pos = live["open"]
+        state = (f"Otwarta pozycja {'LONG' if pos['d'] == 1 else 'SHORT'} po {num(pos['entry'])}, stop {num(pos['stop'])}."
+                 if pos else
+                 f"Sygnał {'LONG' if live['signal'][0] == 1 else 'SHORT'}: wejście na następnej świecy."
+                 if live["signal"] else "Czeka na sygnał.")
+        now = (f"<div class=card><b>{e(state)}</b><br><span class=dim>cena {num(live['price'])} · RSI {live['rsi']:.0f} · "
+               f"wstęgi {num(live['lo'])} – {num(live['hi'])}</span></div>"
+               + tiles([("portfel świń", f"${live['eq']:.2f}"), ("zamknięte", live["n"])])
+               + (hog_trades(live["trades"]) if live["n"] else "<p class=dim>Od włączenia nie ma jeszcze zamkniętych transakcji.</p>"))
+    warn = ""
+    h1 = HOG_SIM.get("1h")
+    if h1 and h1["spikes"] > h1["bars"] * 0.01:
+        warn = (f"<p class=warn>Uwaga: {h1['spikes']} z {h1['bars']} świec godzinowych ma zasięg ponad 5 razy większy od typowego. "
+                "To mogą być błędy danych, a wtedy wynik testu jest zawyżony albo zaniżony.</p>")
+    return (f"<h3>Lean hogs: gra na dołkach i górkach</h3><p class=dim>Osobna strategia i osobny wirtualny portfel, tylko na świniach. "
+            f"LONG, gdy cena spadnie pod dolną wstęgę, RSI jest poniżej 30 i świeca zawraca w górę. SHORT odwrotnie. "
+            f"Wyjście na przeciwnej wstędze, na stopie albo po {HOG_BARS_IN_TRADE} świecach.</p>"
+            f"<p class=warn>{e(hog.get('error', ''))}</p>{warn}{chart}<h3>Teraz</h3>{now}"
+            + hog_test(HOG_SIM.get("year"), "Backtest: ostatni rok (1H)", "Z prowizją i poślizgiem. Dane Yahoo.")
+            + hog_test(HOG_SIM.get("15m"), "Dla porównania: 15 minut (ok. 60 dni)", "Ta sama strategia na krótszych świecach.")
+            + "<p class=dim>Wynik z przeszłości nie gwarantuje zysku.</p>")
 
 
 # ---------- AI (może tylko ZAWETOWAĆ, nie omija zasad ryzyka) ----------
@@ -954,6 +1019,8 @@ def add_log(s, t, sym, status, score, why):
 def try_entry(s, sym, ctx, sig, t):
     """Wejście po zamknięciu świecy z chwili t."""
     b = s["book"]
+    if sym == HOG:
+        return "WAIT", "świnie gra osobna strategia (zakładka Świnie)"
     if sym in b["open"]:
         return "WAIT", "pozycja już otwarta"
     event = blackout(t)
@@ -1349,7 +1416,7 @@ function replay(){
  addLines(replayChart.series,[['wejście',t.entry,'#c084fc'],['SL',t.sl,'#f87171'],['TP1',t.tp1,'#4ade80'],['TP3',t.tp3,'#4ade80']]);
  replayChart.chart.timeScale().fitContent();
 }
-let hogChart=null, hogIv='1d';
+let hogChart=null, hogIv='1h';
 function hogDraw(){
  const el=$('hchart'); if(!el||!window.LightweightCharts) return;
  const sel=$('hsel'); sel.value=hogIv; sel.onchange=()=>{hogIv=sel.value;hogDraw()};
@@ -1367,6 +1434,9 @@ function hogDraw(){
   hogChart.addLineSeries({color,lineWidth:2,priceLineVisible:false,lastValueVisible:false}).setData(c.map((x,i)=>({time:x.time,value:avg[i]})));
  }
  const byTime=new Map(c.map(x=>[x.time,x]));
+ if(hogIv==='1h') made.series.setMarkers(read('hogmarks').map(([t,d,text])=>({time:local(Math.floor((t-3600)/3600)*3600),
+  position:d===1?'belowBar':'aboveBar',shape:d===1?'arrowUp':d===-1?'arrowDown':'circle',color:d===1?'#4ade80':d===-1?'#f87171':'#fbbf24',text}))
+  .filter(m=>byTime.has(m.time)).sort((a,b)=>a.time-b.time));
  const info=x=>{if(x)$('hinfo').textContent=new Date(x.time*1000).toISOString().slice(0,SEC[hogIv]<86400?16:10).replace('T',' ')+' · otw. '+fmt(x.open)+' · maks. '+fmt(x.high)+' · min. '+fmt(x.low)+' · zamk. '+fmt(x.close)+' · wolumen '+Math.round(x.volume)};
  info(c[c.length-1]);
  hogChart.subscribeCrosshairMove(m=>info(byTime.get(m.time)||c[c.length-1]));
